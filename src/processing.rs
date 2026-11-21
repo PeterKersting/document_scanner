@@ -1,7 +1,6 @@
 //! Image post-processing: document edge detection, perspective correction and
 //! colour reduction.
 
-use crate::config::ColorMode;
 use image::{imageops::FilterType, DynamicImage, GrayImage, Rgb, RgbImage};
 use imageproc::contours::{find_contours, BorderType};
 use imageproc::geometric_transformations::{warp_into, Border, Interpolation, Projection};
@@ -160,17 +159,6 @@ pub fn crop_to_quad(img: &RgbImage, q: &Quad) -> RgbImage {
     out
 }
 
-/// Converts the scan to the requested colour mode.
-///
-/// Black & white pages are kept in grayscale here; the threshold is chosen in
-/// the preview and applied when saving (see [`threshold`]).
-pub fn apply_color_mode(img: RgbImage, mode: ColorMode) -> DynamicImage {
-    match mode {
-        ColorMode::Color => DynamicImage::ImageRgb8(img),
-        ColorMode::Gray | ColorMode::BlackWhite => DynamicImage::ImageRgb8(img).into_luma8().into(),
-    }
-}
-
 /// Picks a black & white threshold for a document page.
 ///
 /// Assumes that most of the page is paper and only a small part is ink: the
@@ -304,14 +292,16 @@ pub fn threshold(img: &DynamicImage, level: u8) -> DynamicImage {
     DynamicImage::ImageLuma8(gray)
 }
 
-/// Prepares a raw scan: applies the colour mode and detects the page edges.
-/// The cropped variant is computed up front so cropping can be switched on or
-/// off after scanning without delay.
-pub fn process_page(img: RgbImage, mode: ColorMode) -> crate::output::ScannedPage {
+/// Prepares a raw scan: detects the page edges (if `detect_edges`) and whether
+/// it is blank. The page stays in colour; the colour mode is applied when
+/// previewing and saving. The cropped variant is computed up front so cropping
+/// can be switched on or off after scanning without delay.
+pub fn process_page(img: RgbImage, detect_edges: bool) -> crate::output::ScannedPage {
     let blank = is_blank(&img);
-    let cropped = detect_document(&img).map(|q| apply_color_mode(crop_to_quad(&img, &q), mode));
+    let quad = if detect_edges { detect_document(&img) } else { None };
+    let cropped = quad.map(|q| DynamicImage::ImageRgb8(crop_to_quad(&img, &q)));
     crate::output::ScannedPage {
-        full: apply_color_mode(img, mode),
+        full: DynamicImage::ImageRgb8(img),
         cropped,
         blank,
     }

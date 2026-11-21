@@ -37,10 +37,9 @@ fn scan_pages(settings: &ScanSettings) -> anyhow::Result<Vec<image::RgbImage>> {
 fn process(pages: Vec<image::RgbImage>, settings: &ScanSettings) -> anyhow::Result<()> {
     let processed: Vec<_> = pages
         .into_iter()
-        .map(|p| processing::process_page(p, settings.color))
+        .map(|p| processing::process_page(p, settings.detect_edges))
         .collect();
-    let mut doc = output::ScannedDocument::new(processed, settings.resolution, 1)?;
-    doc.color = settings.color;
+    let doc = output::ScannedDocument::new(processed, settings.resolution, 1)?;
     println!("edges found on {} page(s)", doc.edges_found());
     let result = output::build(&doc, settings, &[], &output::output_groups(&doc, settings, &Default::default()), &|m| println!("  {m}"))?;
     println!("notes: {:?}", result.notes);

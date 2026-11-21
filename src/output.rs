@@ -14,7 +14,8 @@ use std::process::Command;
 
 /// One scanned page, kept in memory until the document is saved.
 pub struct ScannedPage {
-    /// The whole scan area (colour mode already applied).
+    /// The whole scan area, in colour (the colour mode is applied when
+    /// previewing and saving, see [`Tone`]).
     pub full: DynamicImage,
     /// The page cropped and straightened along its detected edges, if found.
     pub cropped: Option<DynamicImage>,
@@ -31,9 +32,8 @@ pub struct ScannedDocument {
     pub pages: Vec<ScannedPage>,
     /// Pages per document: 2 for duplex feeder scans (front + back), else 1.
     pub pages_per_doc: usize,
-    /// Colour mode the pages were scanned in. Black & white pages are kept in
-    /// grayscale until saving (see [`Tone::Threshold`]).
-    pub color: ColorMode,
+    /// Whether page edges were looked for while scanning.
+    pub edges_detected: bool,
 }
 
 impl ScannedDocument {
@@ -49,7 +49,7 @@ impl ScannedDocument {
             resolution,
             pages,
             pages_per_doc: pages_per_doc.max(1),
-            color: ColorMode::Color,
+            edges_detected: true,
         })
     }
 
@@ -129,10 +129,11 @@ pub fn rotate_degrees(img: &DynamicImage, degrees: f32, bilevel: bool) -> Dynami
 /// Tonal adjustment of a page, applied before rotating and cropping.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Tone {
-    /// Unchanged (or automatic threshold for black & white scans).
+    /// Unchanged colour page. In [`build`], the default for the colour mode
+    /// of the settings (automatic threshold for black & white).
     #[default]
     None,
-    /// Grayscale brightness and contrast, both −100…100.
+    /// Grayscale with brightness and contrast, both −100…100.
     Adjust { brightness: f32, contrast: f32 },
     /// Black & white: pixels darker than this level become black.
     Threshold(u8),
@@ -142,7 +143,6 @@ impl Tone {
     pub fn apply<'a>(self, img: &'a DynamicImage) -> Cow<'a, DynamicImage> {
         match self {
             Tone::None => Cow::Borrowed(img),
-            Tone::Adjust { brightness, contrast } if brightness == 0.0 && contrast == 0.0 => Cow::Borrowed(img),
             Tone::Adjust { brightness, contrast } => Cow::Owned(processing::adjust_gray(img, brightness, contrast)),
             Tone::Threshold(level) => Cow::Owned(processing::threshold(img, level)),
         }
@@ -383,8 +383,9 @@ pub fn build(
     let image = |i: usize| -> Cow<DynamicImage> {
         let img = doc.page(i, settings.auto_crop);
         let edit = edits.get(i).copied().unwrap_or_default();
-        let tone = match (edit.tone, doc.color) {
+        let tone = match (edit.tone, settings.color) {
             (Tone::None, ColorMode::BlackWhite) => Tone::Threshold(processing::auto_threshold(img)),
+            (Tone::None, ColorMode::Gray) => Tone::Adjust { brightness: settings.brightness, contrast: settings.contrast },
             (t, _) => t,
         };
         let bilevel = matches!(tone, Tone::Threshold(_));
@@ -602,8 +603,8 @@ mod tests {
         assert_eq!(out.get_pixel(0, 0).0[0], 255, "corners are white");
     }
 
-    /// Gray page with a dark bar, scanned in `color` mode.
-    fn bar_doc(color: ColorMode) -> ScannedDocument {
+    /// Gray page with a dark bar.
+    fn bar_doc() -> ScannedDocument {
         let mut gray = image::GrayImage::from_pixel(200, 280, image::Luma([235]));
         for y in 100..110 {
             for x in 30..170 {
@@ -611,15 +612,13 @@ mod tests {
             }
         }
         let page = ScannedPage { full: DynamicImage::ImageLuma8(gray), cropped: None, blank: false };
-        let mut doc = ScannedDocument::new(vec![page], 75, 1).unwrap();
-        doc.color = color;
-        doc
+        ScannedDocument::new(vec![page], 75, 1).unwrap()
     }
 
     #[test]
     fn black_and_white_is_thresholded_when_saving() {
-        let doc = bar_doc(ColorMode::BlackWhite);
-        let s = ScanSettings { format: OutputFormat::Png, ..Default::default() };
+        let doc = bar_doc();
+        let s = ScanSettings { format: OutputFormat::Png, color: ColorMode::BlackWhite, ..Default::default() };
         let groups = output_groups(&doc, &s, &HashSet::new());
         // Automatic threshold.
         let built = build(&doc, &s, &[], &groups, &|_| {}).unwrap();
@@ -636,8 +635,8 @@ mod tests {
 
     #[test]
     fn grayscale_brightness_is_applied_when_saving() {
-        let doc = bar_doc(ColorMode::Gray);
-        let s = ScanSettings { format: OutputFormat::Png, ..Default::default() };
+        let doc = bar_doc();
+        let s = ScanSettings { format: OutputFormat::Png, color: ColorMode::Gray, ..Default::default() };
         let groups = output_groups(&doc, &s, &HashSet::new());
         let edit = PageEdit { tone: Tone::Adjust { brightness: -20.0, contrast: 0.0 }, ..Default::default() };
         let built = build(&doc, &s, &[edit], &groups, &|_| {}).unwrap();
@@ -649,7 +648,7 @@ mod tests {
     #[test]
     fn quarter_turns_are_applied_before_the_crop() {
         // 200 × 280 page with a dark bar in its top quarter.
-        let doc = bar_doc(ColorMode::Gray);
+        let doc = bar_doc();
         let s = ScanSettings { format: OutputFormat::Png, ..Default::default() };
         let groups = output_groups(&doc, &s, &HashSet::new());
         // One turn clockwise: landscape, the bar now runs top to bottom on the right.

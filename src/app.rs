@@ -344,7 +344,10 @@ impl ScanApp {
         };
         self.discard_document();
         self.message = None;
-        let settings = self.config.settings.clone();
+        // Always scan in colour: the selected colour mode is applied to the
+        // preview and when saving, so it can still be changed after scanning.
+        let mut settings = self.config.settings.clone();
+        settings.color = ColorMode::Color;
         let caps = self.caps.clone();
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -359,12 +362,16 @@ impl ScanApp {
                 let total = raw.len();
                 let mut pages = Vec::with_capacity(total);
                 for (i, img) in raw.into_iter().enumerate() {
-                    progress(format!("Detecting page edges ({} of {total})…", i + 1));
-                    pages.push(processing::process_page(img, settings.color));
+                    progress(if settings.detect_edges {
+                        format!("Detecting page edges ({} of {total})…", i + 1)
+                    } else {
+                        format!("Processing page {} of {total}…", i + 1)
+                    });
+                    pages.push(processing::process_page(img, settings.detect_edges));
                 }
                 let pages_per_doc = if settings.source == Source::FeederDuplex { 2 } else { 1 };
                 let mut doc = ScannedDocument::new(pages, settings.resolution, pages_per_doc)?;
-                doc.color = settings.color;
+                doc.edges_detected = settings.detect_edges;
                 Ok(doc)
             };
             let result = run().map_err(|e| format!("{e:#}"));
@@ -406,7 +413,9 @@ impl ScanApp {
         if blank > 0 {
             text.push_str(&format!(" {} look blank.", plural(blank, "page")));
         }
-        text.push_str(&format!(" Page edges detected on {edges} of {n}."));
+        if doc.edges_detected {
+            text.push_str(&format!(" Page edges detected on {edges} of {n}."));
+        }
         self.message = Some((text, MsgKind::Info));
         self.doc = Some(Arc::new(doc));
     }
@@ -479,22 +488,19 @@ impl ScanApp {
         t
     }
 
-    /// Tonal adjustment for page `i`, depending on the colour mode of the scan.
+    /// How page `i` is shown and saved, depending on the selected colour mode
+    /// (the scan itself is always in colour).
     fn page_tone(&mut self, i: usize) -> Tone {
-        match self.doc.as_ref().map(|d| d.color) {
-            Some(ColorMode::Gray) => {
+        match self.config.settings.color {
+            ColorMode::Gray => {
                 let s = &self.config.settings;
-                if s.brightness == 0.0 && s.contrast == 0.0 {
-                    Tone::None
-                } else {
-                    Tone::Adjust { brightness: s.brightness, contrast: s.contrast }
-                }
+                Tone::Adjust { brightness: s.brightness, contrast: s.contrast }
             }
-            Some(ColorMode::BlackWhite) => Tone::Threshold(match self.threshold {
+            ColorMode::BlackWhite => Tone::Threshold(match self.threshold {
                 Some(t) => t,
                 None => self.auto_threshold(i),
             }),
-            _ => Tone::None,
+            ColorMode::Color => Tone::None,
         }
     }
 
@@ -883,6 +889,10 @@ impl ScanApp {
                 });
                 ui.end_row();
             });
+            ui.checkbox(&mut self.config.settings.detect_edges, "Detect page edges").on_hover_text(
+                "Find the page on the scanner glass so it can be cropped and straightened. \
+                 Turn off to always keep the full scan area.",
+            );
         });
         if self.config.settings.source.is_feeder() {
             ui.small("All pages in the feeder are scanned into one document.");
@@ -997,7 +1007,9 @@ impl ScanApp {
                     self.view.fit = true;
                 }
             });
-            if found == 0 {
+            if !doc.edges_detected {
+                ui.small("Edge detection was off for this scan – the full scan area is used.");
+            } else if found == 0 {
                 ui.small("No page edges detected – the full scan area is used.");
             } else if found < pages {
                 ui.small(format!("Edges detected on {found} of {pages} pages."));
@@ -1026,9 +1038,21 @@ impl ScanApp {
             }
         });
 
-        if doc.color != ColorMode::Color {
-            subpanel(ui, "Contrast", |ui| self.tone_controls(ui, busy, doc.color));
-        }
+        subpanel(ui, "Color & contrast", |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Color");
+                    let s = &mut self.config.settings;
+                    egui::ComboBox::from_id_salt("preview-color").selected_text(s.color.label()).show_ui(ui, |ui| {
+                        for c in &self.caps.colors {
+                            ui.selectable_value(&mut s.color, *c, c.label());
+                        }
+                    });
+                });
+            });
+            let color = self.config.settings.color;
+            self.tone_controls(ui, busy, color);
+        });
 
         subpanel(ui, "Rotation", |ui| {
             ui.add_enabled_ui(!busy, |ui| {
@@ -1967,12 +1991,12 @@ mod tests {
                     }
                 }
             }
-            processing::process_page(img, ColorMode::BlackWhite)
+            processing::process_page(img, true)
         };
-        let mut doc = ScannedDocument::new(vec![text_page(), text_page()], 75, 1).unwrap();
-        doc.color = ColorMode::BlackWhite;
+        let doc = ScannedDocument::new(vec![text_page(), text_page()], 75, 1).unwrap();
+        app.config.settings.color = ColorMode::BlackWhite;
         app.show_document(doc);
-        assert!(matches!(app.doc.as_ref().unwrap().pages[0].full, image::DynamicImage::ImageLuma8(_)), "kept in gray");
+        assert!(matches!(app.doc.as_ref().unwrap().pages[0].full, image::DynamicImage::ImageRgb8(_)), "kept in colour");
         let Tone::Threshold(auto) = app.page_tone(0) else { panic!() };
         assert!((90..220).contains(&auto), "{auto}");
         app.threshold = Some(77);
@@ -1987,13 +2011,19 @@ mod tests {
         assert_eq!(app.textures.values().next().unwrap().tone, Tone::Threshold(auto));
         assert_eq!(w, w2);
 
-        // Grayscale scans get brightness and contrast instead.
-        let mut doc = ScannedDocument::new(vec![text_page()], 75, 1).unwrap();
-        doc.color = ColorMode::Gray;
-        app.show_document(doc);
-        assert_eq!(app.page_tone(0), Tone::None);
+        // Switching to grayscale after the scan: brightness and contrast
+        // instead, and the preview turns gray.
+        app.config.settings.color = ColorMode::Gray;
+        assert_eq!(app.page_tone(0), Tone::Adjust { brightness: 0.0, contrast: 0.0 });
         app.config.settings.brightness = 10.0;
         assert_eq!(app.page_tone(0), Tone::Adjust { brightness: 10.0, contrast: 0.0 });
+        run_frames(&mut app, &ctx, 2);
+        assert!(app.textures.values().all(|t| t.tone == Tone::Adjust { brightness: 10.0, contrast: 0.0 }));
+
+        // And back to colour shows the page as scanned.
+        app.config.settings.color = ColorMode::Color;
+        assert_eq!(app.page_tone(0), Tone::None);
+        assert_eq!(app.page_tone(0).apply(app.doc.as_ref().unwrap().page(0, false)).color(), image::ColorType::Rgb8);
         run_frames(&mut app, &ctx, 2);
     }
 

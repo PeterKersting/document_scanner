@@ -116,7 +116,9 @@ pub struct ScanSettings {
     pub ocr: bool,
     /// Tesseract language codes, e.g. "deu+eng".
     pub ocr_lang: String,
-    /// Detect the document edges and crop / straighten the page.
+    /// Look for the page edges while scanning (needed for `auto_crop`).
+    pub detect_edges: bool,
+    /// Crop / straighten the page along its detected edges.
     pub auto_crop: bool,
     pub jpeg_quality: u8,
     /// Leave out empty pages (e.g. blank backs in duplex scans).
@@ -138,6 +140,7 @@ impl Default for ScanSettings {
             format: OutputFormat::Pdf,
             ocr: true,
             ocr_lang: "deu+eng".into(),
+            detect_edges: true,
             auto_crop: true,
             jpeg_quality: 85,
             skip_blank: true,
