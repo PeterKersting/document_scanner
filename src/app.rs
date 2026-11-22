@@ -111,6 +111,8 @@ pub struct ScanApp {
     /// Black & white threshold set by hand, per page. Other pages use the
     /// automatic level (Auto contrast) or [`processing::DEFAULT_THRESHOLD`].
     thresholds: HashMap<usize, u8>,
+    /// All page indices in the order they are shown and saved.
+    order: Vec<usize>,
     /// Automatic threshold per (page, uses auto-cropped image).
     auto_thresholds: HashMap<(usize, bool), u8>,
     /// Automatic contrast per page (computed once).
@@ -219,6 +221,7 @@ impl ScanApp {
             rotations: HashMap::new(),
             quarter_turns: HashMap::new(),
             thresholds: HashMap::new(),
+            order: Vec::new(),
             auto_thresholds: HashMap::new(),
             auto_levels: HashMap::new(),
             open_section,
@@ -399,6 +402,7 @@ impl ScanApp {
         self.rotations.clear();
         self.quarter_turns.clear();
         self.thresholds.clear();
+        self.order = (0..doc.pages.len()).collect();
         self.auto_thresholds.clear();
         self.auto_levels.clear();
         self.deleted.clear();
@@ -450,6 +454,7 @@ impl ScanApp {
         self.rotations.clear();
         self.quarter_turns.clear();
         self.deleted.clear();
+        self.order.clear();
         self.crop_mode = false;
     }
 
@@ -565,6 +570,7 @@ impl ScanApp {
     }
 
     /// Documents (sheets) with the pages that are still there.
+    #[cfg(test)]
     fn visible_docs(&self) -> Vec<Vec<usize>> {
         match &self.doc {
             Some(doc) => doc.documents(false, &self.deleted_set()),
@@ -572,10 +578,31 @@ impl ScanApp {
         }
     }
 
-    /// All pages not deleted, in scan order (fronts and backs of duplex
-    /// sheets one after the other).
+    /// All pages not deleted, in the order they will be saved (scan order
+    /// unless rearranged; fronts and backs of duplex sheets one after the other).
     fn visible_pages(&self) -> Vec<usize> {
-        self.visible_docs().concat()
+        let deleted = self.deleted_set();
+        self.order.iter().copied().filter(|p| !deleted.contains(p)).collect()
+    }
+
+    /// Moves the current page `delta` places earlier (negative) or later
+    /// among the visible pages.
+    fn move_page(&mut self, delta: i64) {
+        let pages = self.visible_pages();
+        let Some(pos) = pages.iter().position(|&p| p == self.page) else { return };
+        let target = (pos as i64 + delta).clamp(0, pages.len() as i64 - 1) as usize;
+        if target == pos {
+            return;
+        }
+        let other = pages[target];
+        let a = self.order.iter().position(|&p| p == self.page).unwrap();
+        let b = self.order.iter().position(|&p| p == other).unwrap();
+        self.order.swap(a, b);
+    }
+
+    /// Reverses the order of all pages, e.g. for a stack fed in back to front.
+    fn reverse_pages(&mut self) {
+        self.order.reverse();
     }
 
     /// Shows another page and fits it into the window.
@@ -663,7 +690,7 @@ impl ScanApp {
                 crop: self.manual_crops.get(&self.page_key(i)).map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]),
             })
             .collect();
-        let groups = output::output_groups(&doc, &settings, &self.deleted_set());
+        let groups = output::output_groups_in(&doc, &settings, &self.deleted_set(), &self.order);
         if groups.is_empty() {
             self.message = Some(("Nothing to save – all pages are deleted or blank.".into(), MsgKind::Error));
             return;
@@ -991,6 +1018,31 @@ impl ScanApp {
                         self.step_page(1);
                     }
                 });
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(pos > 0, egui::Button::new("⏴ Move earlier"))
+                            .on_hover_text("Move this page one place earlier (Shift + ←)")
+                            .clicked()
+                        {
+                            self.move_page(-1);
+                        }
+                        if ui
+                            .add_enabled(pos + 1 < total, egui::Button::new("Move later ⏵"))
+                            .on_hover_text("Move this page one place later (Shift + →)")
+                            .clicked()
+                        {
+                            self.move_page(1);
+                        }
+                    });
+                    if ui
+                        .button("⇅  Reverse page order")
+                        .on_hover_text("Put the last page first, e.g. for a stack scanned back to front")
+                        .clicked()
+                    {
+                        self.reverse_pages();
+                    }
+                });
             }
             if doc.pages[self.page].blank {
                 let note = if self.config.settings.skip_blank {
@@ -1288,7 +1340,7 @@ impl ScanApp {
             ui.add_space(4.0);
             ui.label("Name");
             let ext = self.config.settings.format.extension();
-            let count = output::output_groups(&doc, &self.config.settings, &self.deleted_set()).len();
+            let count = output::output_groups_in(&doc, &self.config.settings, &self.deleted_set(), &self.order).len();
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!(".{ext}"));
@@ -1500,13 +1552,16 @@ impl ScanApp {
             }
             let typing = ctx.memory(|m| m.focused().is_some());
             if !typing {
-                let (left, right) =
-                    ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
-                if left {
-                    self.step_page(-1);
-                }
-                if right {
-                    self.step_page(1);
+                let (left, right, shift) = ui.input(|i| {
+                    (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.modifiers.shift)
+                });
+                let delta = i64::from(right) - i64::from(left);
+                if delta != 0 {
+                    if shift {
+                        self.move_page(delta);
+                    } else {
+                        self.step_page(delta);
+                    }
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
                     self.delete_current_page();
@@ -1890,6 +1945,36 @@ mod tests {
         app.undo_delete();
         assert_eq!(app.page, 1);
         assert_eq!(app.visible_docs(), vec![vec![1]]);
+    }
+
+    #[test]
+    fn rearrange_and_reverse_pages() {
+        let mut app = ScanApp::with_config(Config::default());
+        app.persist = false;
+        let page = || ScannedPage {
+            full: image::DynamicImage::ImageRgb8(image::RgbImage::new(20, 30)),
+            cropped: None,
+            blank: false,
+        };
+        app.show_document(ScannedDocument::new((0..4).map(|_| page()).collect(), 75, 1).unwrap());
+        assert_eq!(app.visible_pages(), vec![0, 1, 2, 3]);
+        app.move_page(1);
+        assert_eq!(app.visible_pages(), vec![1, 0, 2, 3], "page 0 moved one place later");
+        assert_eq!(app.page, 0, "the moved page stays selected");
+        app.move_page(-5);
+        assert_eq!(app.visible_pages(), vec![0, 1, 2, 3], "stops at the start");
+        app.reverse_pages();
+        assert_eq!(app.visible_pages(), vec![3, 2, 1, 0]);
+        // Moving skips deleted pages; they come back where they were.
+        app.go_to_page(3);
+        app.deleted.push(2);
+        app.move_page(1);
+        assert_eq!(app.visible_pages(), vec![1, 3, 0]);
+        app.undo_delete();
+        assert_eq!(app.visible_pages(), vec![1, 2, 3, 0]);
+        // A new scan starts in scan order again.
+        app.show_document(ScannedDocument::new((0..2).map(|_| page()).collect(), 75, 1).unwrap());
+        assert_eq!(app.visible_pages(), vec![0, 1]);
     }
 
     #[test]

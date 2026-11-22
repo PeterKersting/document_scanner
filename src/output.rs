@@ -206,16 +206,41 @@ pub struct PageEdit {
 }
 
 /// How the scanned pages are split into output files: one entry per file,
-/// each holding the page indices that go into it.
+/// each holding the page indices that go into it, in scan order.
 pub fn output_groups(doc: &ScannedDocument, settings: &ScanSettings, deleted: &HashSet<usize>) -> Vec<Vec<usize>> {
-    let docs = doc.documents(settings.skip_blank, deleted);
+    let order: Vec<usize> = (0..doc.pages.len()).collect();
+    output_groups_in(doc, settings, deleted, &order)
+}
+
+/// Like [`output_groups`], with the pages rearranged into `order` (a
+/// permutation of all page indices). A combined PDF and single images follow
+/// `order` exactly; separate PDFs keep the pages of each sheet together, sheets
+/// sorted by their first page in `order`.
+pub fn output_groups_in(
+    doc: &ScannedDocument,
+    settings: &ScanSettings,
+    deleted: &HashSet<usize>,
+    order: &[usize],
+) -> Vec<Vec<usize>> {
+    let keep = |i: &usize| !deleted.contains(i) && !(settings.skip_blank && doc.pages[*i].blank);
+    let all: Vec<usize> = order.iter().copied().filter(keep).collect();
     match settings.format {
         OutputFormat::Pdf if settings.combine_pdf => {
-            let all = docs.concat();
             if all.is_empty() { Vec::new() } else { vec![all] }
         }
-        OutputFormat::Pdf => docs,
-        _ => docs.concat().into_iter().map(|i| vec![i]).collect(),
+        OutputFormat::Pdf => {
+            let mut rank = vec![usize::MAX; doc.pages.len()];
+            for (r, &p) in order.iter().enumerate() {
+                rank[p] = r;
+            }
+            let mut docs = doc.documents(settings.skip_blank, deleted);
+            for d in &mut docs {
+                d.sort_by_key(|p| rank[*p]);
+            }
+            docs.sort_by_key(|d| rank[d[0]]);
+            docs
+        }
+        _ => all.into_iter().map(|i| vec![i]).collect(),
     }
 }
 
@@ -609,6 +634,23 @@ mod tests {
         assert_eq!(output_groups(&doc, &s, &deleted), vec![vec![0]]);
         let deleted: HashSet<usize> = [0, 1, 2, 3].into_iter().collect();
         assert!(output_groups(&doc, &s, &deleted).is_empty());
+    }
+
+    #[test]
+    fn rearranged_pages_are_saved_in_order() {
+        // Two duplex sheets: 0/1 and 2/3, pages rearranged to 3, 0, 2, 1.
+        let doc = test_doc(&[false, false, false, false], 2);
+        let order = [3, 0, 2, 1];
+        let none = HashSet::new();
+        let combined = ScanSettings::default();
+        assert_eq!(output_groups_in(&doc, &combined, &none, &order), vec![vec![3, 0, 2, 1]]);
+        let images = ScanSettings { format: OutputFormat::Png, ..Default::default() };
+        assert_eq!(output_groups_in(&doc, &images, &none, &order), vec![vec![3], vec![0], vec![2], vec![1]]);
+        // One PDF per sheet: sheets stay together, the second sheet comes first.
+        let separate = ScanSettings { combine_pdf: false, ..Default::default() };
+        assert_eq!(output_groups_in(&doc, &separate, &none, &order), vec![vec![3, 2], vec![0, 1]]);
+        let deleted: HashSet<usize> = [0].into_iter().collect();
+        assert_eq!(output_groups_in(&doc, &combined, &deleted, &order), vec![vec![3, 2, 1]]);
     }
 
     #[test]
