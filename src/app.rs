@@ -103,10 +103,13 @@ pub struct ScanApp {
     crop_mode: bool,
     /// The expanded group in the left panel (at most one).
     open_section: Option<Section>,
-    /// Black & white threshold chosen by the user for all pages; `None` = automatic per page.
-    threshold: Option<u8>,
+    /// Black & white threshold set by hand, per page. Other pages use the
+    /// automatic level (Auto contrast) or [`processing::DEFAULT_THRESHOLD`].
+    thresholds: HashMap<usize, u8>,
     /// Automatic threshold per (page, uses auto-cropped image).
     auto_thresholds: HashMap<(usize, bool), u8>,
+    /// Automatic contrast per page (computed once).
+    auto_levels: HashMap<(usize, bool), processing::Levels>,
     /// Rotation in degrees (clockwise) per (page, uses auto-cropped image).
     rotations: HashMap<(usize, bool), f32>,
     /// Quarter turns clockwise (1…3) per (page, uses auto-cropped image).
@@ -210,8 +213,9 @@ impl ScanApp {
             manual_crops: HashMap::new(),
             rotations: HashMap::new(),
             quarter_turns: HashMap::new(),
-            threshold: None,
+            thresholds: HashMap::new(),
             auto_thresholds: HashMap::new(),
+            auto_levels: HashMap::new(),
             open_section,
             deleted: Vec::new(),
             crop_mode: false,
@@ -372,6 +376,9 @@ impl ScanApp {
                 let pages_per_doc = if settings.source == Source::FeederDuplex { 2 } else { 1 };
                 let mut doc = ScannedDocument::new(pages, settings.resolution, pages_per_doc)?;
                 doc.edges_detected = settings.detect_edges;
+                if settings.auto_rotate {
+                    doc.detect_skew(MAX_ROTATION, &progress);
+                }
                 Ok(doc)
             };
             let result = run().map_err(|e| format!("{e:#}"));
@@ -386,8 +393,9 @@ impl ScanApp {
         self.manual_crops.clear();
         self.rotations.clear();
         self.quarter_turns.clear();
-        self.threshold = None;
+        self.thresholds.clear();
         self.auto_thresholds.clear();
+        self.auto_levels.clear();
         self.deleted.clear();
         self.crop_mode = false;
         self.open_section = Some(Section::Preview);
@@ -415,6 +423,13 @@ impl ScanApp {
         }
         if doc.edges_detected {
             text.push_str(&format!(" Page edges detected on {edges} of {n}."));
+        }
+        let straightened = doc.skewed_count();
+        if straightened > 0 {
+            text.push_str(&format!(" Straightened {}.", plural(straightened, "page")));
+        }
+        for (&key, &deg) in &doc.skew {
+            self.rotations.insert(key, ((deg.clamp(-MAX_ROTATION, MAX_ROTATION)) * 100.0).round() / 100.0);
         }
         self.message = Some((text, MsgKind::Info));
         self.doc = Some(Arc::new(doc));
@@ -488,18 +503,44 @@ impl ScanApp {
         t
     }
 
+    /// Automatic contrast of page `i` (computed once).
+    fn auto_levels(&mut self, i: usize) -> processing::Levels {
+        let key = self.page_key(i);
+        if let Some(l) = self.auto_levels.get(&key) {
+            return *l;
+        }
+        let Some(doc) = self.doc.clone() else { return processing::Levels::NONE };
+        let l = processing::auto_levels(doc.page(i, key.1));
+        self.auto_levels.insert(key, l);
+        l
+    }
+
+    /// Black & white threshold of page `i` unless set by hand: automatic per
+    /// page with Auto contrast, else a fixed default.
+    fn default_threshold(&mut self, i: usize) -> u8 {
+        if self.config.settings.auto_contrast {
+            self.auto_threshold(i)
+        } else {
+            processing::DEFAULT_THRESHOLD
+        }
+    }
+
     /// How page `i` is shown and saved, depending on the selected colour mode
-    /// (the scan itself is always in colour).
+    /// (the scan itself is always in colour) and automatic contrast, which is
+    /// worked out for each page on its own.
     fn page_tone(&mut self, i: usize) -> Tone {
+        let auto = self.config.settings.auto_contrast;
         match self.config.settings.color {
             ColorMode::Gray => {
+                let levels = if auto { self.auto_levels(i) } else { processing::Levels::NONE };
                 let s = &self.config.settings;
-                Tone::Adjust { brightness: s.brightness, contrast: s.contrast }
+                Tone::Adjust { brightness: s.brightness, contrast: s.contrast, levels }
             }
-            ColorMode::BlackWhite => Tone::Threshold(match self.threshold {
-                Some(t) => t,
-                None => self.auto_threshold(i),
+            ColorMode::BlackWhite => Tone::Threshold(match self.thresholds.get(&i) {
+                Some(&t) => t,
+                None => self.default_threshold(i),
             }),
+            ColorMode::Color if auto => Tone::Levels(self.auto_levels(i)),
             ColorMode::Color => Tone::None,
         }
     }
@@ -511,22 +552,6 @@ impl ScanApp {
             self.rotations.remove(&key);
         } else {
             self.rotations.insert(key, degrees);
-        }
-    }
-
-    /// Straightens the current page along its detected lines of text.
-    fn auto_rotate(&mut self) {
-        let Some(doc) = self.doc.clone() else { return };
-        let key = self.page_key(self.page);
-        let page = output::turn_quarters(doc.page(self.page, key.1), self.turns(self.page));
-        match processing::detect_skew(&page, MAX_ROTATION) {
-            Some(degrees) => {
-                self.set_rotation(degrees);
-                self.message = None;
-            }
-            None => {
-                self.message = Some(("No lines of text found to straighten this page by.".into(), MsgKind::Info));
-            }
         }
     }
 
@@ -542,11 +567,10 @@ impl ScanApp {
         }
     }
 
-    /// Position of the current page: (document index, index within it).
-    fn locate(&self, docs: &[Vec<usize>]) -> Option<(usize, usize)> {
-        docs.iter()
-            .enumerate()
-            .find_map(|(d, pages)| pages.iter().position(|&p| p == self.page).map(|i| (d, i)))
+    /// All pages not deleted, in scan order (fronts and backs of duplex
+    /// sheets one after the other).
+    fn visible_pages(&self) -> Vec<usize> {
+        self.visible_docs().concat()
     }
 
     /// Shows another page and fits it into the window.
@@ -557,36 +581,18 @@ impl ScanApp {
         }
     }
 
-    /// Flips to the previous / next document, keeping the side (front / back).
-    fn flip_document(&mut self, delta: i64) {
-        let docs = self.visible_docs();
-        let Some((cur, _)) = self.locate(&docs) else { return };
-        let ppd = self.doc.as_ref().map_or(1, |d| d.pages_per_doc);
-        let side = self.page % ppd;
-        let target = (cur as i64 + delta).clamp(0, docs.len() as i64 - 1) as usize;
-        let pages = &docs[target];
-        let page = pages.iter().copied().find(|p| p % ppd == side).unwrap_or(pages[0]);
-        self.go_to_page(page);
-    }
-
-    /// Shows the front (0) or back (1) of the current sheet, if it is still there.
-    fn set_side(&mut self, side: usize) {
-        let docs = self.visible_docs();
-        let Some((cur, _)) = self.locate(&docs) else { return };
-        let ppd = self.doc.as_ref().map_or(1, |d| d.pages_per_doc);
-        if let Some(p) = docs[cur].iter().copied().find(|p| p % ppd == side) {
-            self.go_to_page(p);
-        }
+    /// Moves `delta` pages back or forward in the sequence of visible pages.
+    fn step_page(&mut self, delta: i64) {
+        let pages = self.visible_pages();
+        let Some(pos) = pages.iter().position(|&p| p == self.page) else { return };
+        let target = (pos as i64 + delta).clamp(0, pages.len() as i64 - 1) as usize;
+        self.go_to_page(pages[target]);
     }
 
     /// Deletes the page currently shown and moves on to a neighbouring page.
     fn delete_current_page(&mut self) {
-        let before = self.visible_docs();
-        if self.locate(&before).is_none() {
-            return;
-        }
-        let order: Vec<usize> = before.concat();
-        let pos = order.iter().position(|&p| p == self.page).unwrap_or(0);
+        let order = self.visible_pages();
+        let Some(pos) = order.iter().position(|&p| p == self.page) else { return };
         self.deleted.push(self.page);
         self.crop_mode = false;
         // Prefer the next page, otherwise the previous one.
@@ -889,10 +895,21 @@ impl ScanApp {
                 });
                 ui.end_row();
             });
-            ui.checkbox(&mut self.config.settings.detect_edges, "Detect page edges").on_hover_text(
-                "Find the page on the scanner glass so it can be cropped and straightened. \
-                 Turn off to always keep the full scan area.",
-            );
+            ui.horizontal_wrapped(|ui| {
+                let s = &mut self.config.settings;
+                ui.checkbox(&mut s.detect_edges, "Detect page edges").on_hover_text(
+                    "Find the page on the scanner glass so it can be cropped and straightened. \
+                     Turn off to always keep the full scan area.",
+                );
+                ui.checkbox(&mut s.auto_rotate, "Auto rotate").on_hover_text(
+                    "Straighten every page along its lines of text (up to ±5°). \
+                     The angle can still be adjusted per page in the preview.",
+                );
+                ui.checkbox(&mut s.auto_contrast, "Auto contrast").on_hover_text(
+                    "Adjust each page on its own: white paper and black text in colour and \
+                     grayscale, the black & white threshold chosen per page.",
+                );
+            });
         });
         if self.config.settings.source.is_feeder() {
             ui.small("All pages in the feeder are scanned into one document.");
@@ -912,39 +929,25 @@ impl ScanApp {
             ui.weak("Available after scanning.");
             return;
         };
-        let ppd = doc.pages_per_doc;
-        let visible = self.visible_docs();
-        let docs = visible.len();
-        let Some((cur, _)) = self.locate(&visible) else {
+        let visible = self.visible_pages();
+        let total = visible.len();
+        let Some(pos) = visible.iter().position(|&p| p == self.page) else {
             ui.colored_label(WARN, "All pages are deleted.");
             if ui.add_enabled(!busy, egui::Button::new("↶  Undo delete")).clicked() {
                 self.undo_delete();
             }
             return;
         };
-        let side = self.page % ppd;
 
         subpanel(ui, "Page", |ui| {
-            if docs > 1 {
+            if total > 1 {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(cur > 0, egui::Button::new("‹ Prev")).on_hover_text("Previous document (←)").clicked() {
-                        self.flip_document(-1);
+                    if ui.add_enabled(pos > 0, egui::Button::new("‹ Prev")).on_hover_text("Previous page (←)").clicked() {
+                        self.step_page(-1);
                     }
-                    ui.label(RichText::new(format!("Document {} of {docs}", cur + 1)).strong());
-                    if ui.add_enabled(cur + 1 < docs, egui::Button::new("Next ›")).on_hover_text("Next document (→)").clicked() {
-                        self.flip_document(1);
-                    }
-                });
-            }
-            if ppd == 2 {
-                let has = |s: usize| visible[cur].iter().any(|p| p % 2 == s);
-                ui.horizontal(|ui| {
-                    ui.label("Side");
-                    if ui.add_enabled(has(0), egui::Button::selectable(side == 0, "Front")).on_hover_text("↑").clicked() {
-                        self.set_side(0);
-                    }
-                    if ui.add_enabled(has(1), egui::Button::selectable(side == 1, "Back")).on_hover_text("↓").clicked() {
-                        self.set_side(1);
+                    ui.label(RichText::new(format!("Page {} of {total}", pos + 1)).strong());
+                    if ui.add_enabled(pos + 1 < total, egui::Button::new("Next ›")).on_hover_text("Next page (→)").clicked() {
+                        self.step_page(1);
                     }
                 });
             }
@@ -1087,9 +1090,6 @@ impl ScanApp {
                     if ui.add_enabled(rot != 0.0, egui::Button::new("Reset")).clicked() {
                         self.set_rotation(0.0);
                     }
-                    if ui.button("Auto").on_hover_text("Straighten this page along its lines of text").clicked() {
-                        self.auto_rotate();
-                    }
                 });
                 if ui
                     .checkbox(&mut self.config.show_grid, "Show grid")
@@ -1125,37 +1125,53 @@ impl ScanApp {
                 if ui.add_enabled(changed, egui::Button::new("Reset brightness & contrast")).clicked() {
                     s.brightness = 0.0;
                     s.contrast = 0.0;
+                }                if s.auto_contrast {
+                    ui.small("Added on top of the per-page Auto contrast.");
                 }
             }
             ColorMode::BlackWhite => {
-                let auto = self.auto_threshold(self.page);
-                let mut level = self.threshold.map_or(auto as f32, f32::from);
+                let page = self.page;
+                let default = self.default_threshold(page);
+                let manual = self.thresholds.get(&page).copied();
+                let mut level = f32::from(manual.unwrap_or(default));
                 ui.horizontal(|ui| {
                     ui.label("Threshold");
                     ui.spacing_mut().slider_width = 150.0;
                     if ui
                         .add(Self::tone_slider(&mut level, 1.0..=254.0))
-                        .on_hover_text("Pixels darker than this become black. Lower = thinner, lighter text.")
+                        .on_hover_text("Pixels darker than this become black on this page. Lower = thinner, lighter text.")
                         .changed()
                     {
-                        self.threshold = Some(level.round() as u8);
+                        self.thresholds.insert(page, level.round() as u8);
                     }
                 });
                 ui.horizontal(|ui| {
-                    let mut is_auto = self.threshold.is_none();
+                    let reset = if self.config.settings.auto_contrast { "Automatic" } else { "Default" };
                     if ui
-                        .checkbox(&mut is_auto, "Automatic")
-                        .on_hover_text("Chooses the level per page from the brightness of paper and text.")
-                        .changed()
+                        .add_enabled(manual.is_some(), egui::Button::new(reset))
+                        .on_hover_text(format!("Back to the {} level for this page ({default})", reset.to_lowercase()))
+                        .clicked()
                     {
-                        self.threshold = if is_auto { None } else { Some(auto) };
+                        self.thresholds.remove(&page);
                     }
-                    if self.threshold.is_none() {
-                        ui.small(format!("this page: {auto}"));
-                    } else {
-                        ui.small("same level for all pages");
+                    let others = self.visible_pages();
+                    if ui
+                        .add_enabled(others.len() > 1, egui::Button::new("Use for all pages"))
+                        .on_hover_text("Set this level on every page")
+                        .clicked()
+                    {
+                        let t = level.round() as u8;
+                        self.thresholds.extend(others.into_iter().map(|p| (p, t)));
                     }
                 });
+                ui.small(match (manual, self.config.settings.auto_contrast) {
+                    (Some(_), _) => "Set by hand for this page.".to_string(),
+                    (None, true) => "Chosen for this page by Auto contrast.".to_string(),
+                    (None, false) => "Default level.".to_string(),
+                });
+            }
+            ColorMode::Color if self.config.settings.auto_contrast => {
+                ui.small("Contrast adjusted per page by Auto contrast.");
             }
             ColorMode::Color => {}
         });
@@ -1443,25 +1459,13 @@ impl ScanApp {
             }
             let typing = ctx.memory(|m| m.focused().is_some());
             if !typing {
-                let (left, right, up, down) = ui.input(|i| {
-                    (
-                        i.key_pressed(egui::Key::ArrowLeft),
-                        i.key_pressed(egui::Key::ArrowRight),
-                        i.key_pressed(egui::Key::ArrowUp),
-                        i.key_pressed(egui::Key::ArrowDown),
-                    )
-                });
+                let (left, right) =
+                    ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
                 if left {
-                    self.flip_document(-1);
+                    self.step_page(-1);
                 }
                 if right {
-                    self.flip_document(1);
-                }
-                if up {
-                    self.set_side(0);
-                }
-                if down {
-                    self.set_side(1);
+                    self.step_page(1);
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
                     self.delete_current_page();
@@ -1826,9 +1830,13 @@ mod tests {
         app.delete_current_page(); // deletes the front of sheet 1
         assert_eq!(app.page, 1);
         assert_eq!(app.visible_docs(), vec![vec![1], vec![2, 3]]);
-        app.flip_document(1);
-        assert_eq!(app.page, 3, "keeps the back side");
-        app.set_side(0);
+        // Fronts and backs form one sequence: 1, 2, 3.
+        assert_eq!(app.visible_pages(), vec![1, 2, 3]);
+        app.step_page(1);
+        assert_eq!(app.page, 2);
+        app.step_page(5);
+        assert_eq!(app.page, 3, "stops at the last page");
+        app.step_page(-1);
         assert_eq!(app.page, 2);
 
         app.delete_current_page();
@@ -1982,49 +1990,101 @@ mod tests {
     fn tone_follows_colour_mode() {
         let mut app = ScanApp::with_config(Config::default());
         app.persist = false;
-        let text_page = || {
-            let mut img = image::RgbImage::from_pixel(200, 280, image::Rgb([240, 240, 240]));
+        let text_page = |paper: u8, ink: u8| {
+            let mut img = image::RgbImage::from_pixel(200, 280, image::Rgb([paper; 3]));
             for y in (40..240).step_by(20) {
                 for x in 30..170 {
                     for dy in 0..4 {
-                        img.put_pixel(x, y + dy, image::Rgb([40, 40, 40]));
+                        img.put_pixel(x, y + dy, image::Rgb([ink; 3]));
                     }
                 }
             }
             processing::process_page(img, true)
         };
-        let doc = ScannedDocument::new(vec![text_page(), text_page()], 75, 1).unwrap();
+        // A crisp page and a dull one (gray paper, faded text).
+        let doc = ScannedDocument::new(vec![text_page(240, 40), text_page(190, 110)], 75, 1).unwrap();
         app.config.settings.color = ColorMode::BlackWhite;
+        assert!(app.config.settings.auto_contrast, "on by default");
         app.show_document(doc);
         assert!(matches!(app.doc.as_ref().unwrap().pages[0].full, image::DynamicImage::ImageRgb8(_)), "kept in colour");
-        let Tone::Threshold(auto) = app.page_tone(0) else { panic!() };
-        assert!((90..220).contains(&auto), "{auto}");
-        app.threshold = Some(77);
-        assert_eq!(app.page_tone(1), Tone::Threshold(77), "manual level applies to all pages");
+
+        // Auto contrast: a threshold for each page on its own.
+        let Tone::Threshold(t0) = app.page_tone(0) else { panic!() };
+        let Tone::Threshold(t1) = app.page_tone(1) else { panic!() };
+        assert!((40..240).contains(&t0) && (110..190).contains(&t1) && t0 != t1, "{t0} {t1}");
+        // Without it, one level (set by hand) for all pages.
+        app.config.settings.auto_contrast = false;
+        assert_eq!(app.page_tone(0), Tone::Threshold(processing::DEFAULT_THRESHOLD));
+        // A level set by hand applies to that page only, on top of either.
+        app.thresholds.insert(1, 77);
+        assert_eq!(app.page_tone(1), Tone::Threshold(77));
+        assert_eq!(app.page_tone(0), Tone::Threshold(processing::DEFAULT_THRESHOLD), "other pages unchanged");
+        app.config.settings.auto_contrast = true;
+        assert_eq!(app.page_tone(1), Tone::Threshold(77), "kept with Auto contrast");
+        assert_eq!(app.page_tone(0), Tone::Threshold(t0));
+        app.config.settings.auto_contrast = false;
+        app.thresholds.insert(0, 77);
 
         // Preview textures follow the tone; the panel renders and keeps its width.
         let ctx = egui::Context::default();
         let w = run_frames(&mut app, &ctx, 3);
         assert_eq!(app.textures.values().next().unwrap().tone, Tone::Threshold(77));
-        app.threshold = None;
+        app.thresholds.clear();
+        app.config.settings.auto_contrast = true;
         let w2 = run_frames(&mut app, &ctx, 3);
-        assert_eq!(app.textures.values().next().unwrap().tone, Tone::Threshold(auto));
+        assert_eq!(app.textures.values().next().unwrap().tone, Tone::Threshold(t0));
         assert_eq!(w, w2);
 
-        // Switching to grayscale after the scan: brightness and contrast
-        // instead, and the preview turns gray.
+        // Grayscale: per-page levels, then brightness and contrast on top.
         app.config.settings.color = ColorMode::Gray;
-        assert_eq!(app.page_tone(0), Tone::Adjust { brightness: 0.0, contrast: 0.0 });
+        let Tone::Adjust { levels: l0, .. } = app.page_tone(0) else { panic!() };
+        let Tone::Adjust { levels: l1, brightness, .. } = app.page_tone(1) else { panic!() };
+        assert_eq!(brightness, 0.0);
+        assert!(l1.black > l0.black && l1.white < l0.white, "dull page is stretched more: {l0:?} {l1:?}");
+        let dull = app.page_tone(1).apply(app.doc.as_ref().unwrap().page(1, false)).into_owned().into_luma8();
+        assert!(dull.get_pixel(100, 10).0[0] >= 250 && dull.get_pixel(100, 41).0[0] <= 5, "white paper, black text");
         app.config.settings.brightness = 10.0;
-        assert_eq!(app.page_tone(0), Tone::Adjust { brightness: 10.0, contrast: 0.0 });
+        assert_eq!(app.page_tone(0), Tone::Adjust { brightness: 10.0, contrast: 0.0, levels: l0 });
+        app.config.settings.auto_contrast = false;
+        assert_eq!(app.page_tone(0), Tone::Adjust { brightness: 10.0, contrast: 0.0, levels: processing::Levels::NONE });
         run_frames(&mut app, &ctx, 2);
-        assert!(app.textures.values().all(|t| t.tone == Tone::Adjust { brightness: 10.0, contrast: 0.0 }));
 
-        // And back to colour shows the page as scanned.
+        // Colour: unchanged without auto contrast, stretched per page with it.
         app.config.settings.color = ColorMode::Color;
         assert_eq!(app.page_tone(0), Tone::None);
-        assert_eq!(app.page_tone(0).apply(app.doc.as_ref().unwrap().page(0, false)).color(), image::ColorType::Rgb8);
+        app.config.settings.auto_contrast = true;
+        assert_eq!(app.page_tone(1), Tone::Levels(l1));
+        assert_eq!(app.page_tone(1).apply(app.doc.as_ref().unwrap().page(1, false)).color(), image::ColorType::Rgb8);
         run_frames(&mut app, &ctx, 2);
+    }
+
+
+    #[test]
+    fn auto_rotate_straightens_all_pages() {
+        let mut app = ScanApp::with_config(Config::default());
+        app.persist = false;
+        // A page of text lines, tilted clockwise by `tilt` degrees.
+        let tilted_page = |tilt: f32| {
+            let mut img = image::RgbImage::from_pixel(800, 1100, image::Rgb([240, 240, 240]));
+            for y in (100..1000).step_by(30) {
+                for x in (80..720).filter(|x| x % 14 < 9) {
+                    for dy in 0..8 {
+                        img.put_pixel(x, y + dy, image::Rgb([30, 30, 30]));
+                    }
+                }
+            }
+            let img = output::rotate_degrees(&image::DynamicImage::ImageRgb8(img), tilt, false).into_rgb8();
+            processing::process_page(img, false)
+        };
+        let blank = processing::process_page(image::RgbImage::from_pixel(800, 1100, image::Rgb([240, 240, 240])), false);
+        let mut doc = ScannedDocument::new(vec![tilted_page(2.0), tilted_page(-1.2), blank], 75, 1).unwrap();
+        doc.detect_skew(MAX_ROTATION, &|_| {});
+        assert_eq!(doc.skewed_count(), 2);
+        app.show_document(doc);
+        assert!((app.rotation(0) + 2.0).abs() <= 0.1, "{}", app.rotation(0));
+        assert!((app.rotation(1) - 1.2).abs() <= 0.1, "{}", app.rotation(1));
+        assert_eq!(app.rotation(2), 0.0, "blank page is left alone");
+        assert!(app.message.as_ref().unwrap().0.contains("Straightened 2 pages."));
     }
 
     #[test]

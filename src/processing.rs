@@ -167,32 +167,7 @@ pub fn crop_to_quad(img: &RgbImage, q: &Quad) -> RgbImage {
 /// so thin and light strokes stay black while paper texture turns white.
 /// A 4 % margin is ignored (scanner shadows, feeder edges).
 pub fn auto_threshold(img: &DynamicImage) -> u8 {
-    let gray = img.to_luma8();
-    let (w, h) = gray.dimensions();
-    let step = ((w.max(h) / 1500).max(1)) as usize;
-    let (mx, my) = (w / 25, h / 25);
-    let mut hist = [0u64; 256];
-    let mut total = 0u64;
-    for y in (my..h.saturating_sub(my)).step_by(step) {
-        for x in (mx..w.saturating_sub(mx)).step_by(step) {
-            hist[gray.get_pixel(x, y)[0] as usize] += 1;
-            total += 1;
-        }
-    }
-    if total == 0 {
-        return 128;
-    }
-    let percentile = |p: f64| -> i32 {
-        let target = (total as f64 * p).ceil() as u64;
-        let mut acc = 0;
-        for (v, n) in hist.iter().enumerate() {
-            acc += n;
-            if acc >= target.max(1) {
-                return v as i32;
-            }
-        }
-        255
-    };
+    let Some(percentile) = brightness_percentiles(img) else { return 128 };
     let paper = percentile(0.5);
     let ink = percentile(0.01);
     if paper - ink < 60 {
@@ -268,6 +243,93 @@ pub fn detect_skew(img: &DynamicImage, max_degrees: f32) -> Option<f32> {
     (top > base * 1.05).then_some((fine * 100.0).round() / 100.0)
 }
 
+/// Black & white threshold used when automatic contrast is off and no level
+/// has been set by hand.
+pub const DEFAULT_THRESHOLD: u8 = 160;
+
+/// Brightness histogram of `img` (sampled, ignoring a 4 % margin for scanner
+/// shadows and feeder edges), as a function from fraction (0…1) to the
+/// brightness below which that fraction of pixels lies. `None` for an empty image.
+fn brightness_percentiles(img: &DynamicImage) -> Option<impl Fn(f64) -> i32> {
+    let gray = img.to_luma8();
+    let (w, h) = gray.dimensions();
+    let step = ((w.max(h) / 1500).max(1)) as usize;
+    let (mx, my) = (w / 25, h / 25);
+    let mut hist = [0u64; 256];
+    let mut total = 0u64;
+    for y in (my..h.saturating_sub(my)).step_by(step) {
+        for x in (mx..w.saturating_sub(mx)).step_by(step) {
+            hist[gray.get_pixel(x, y)[0] as usize] += 1;
+            total += 1;
+        }
+    }
+    (total > 0).then(|| {
+        move |p: f64| -> i32 {
+            let target = ((total as f64 * p).ceil() as u64).max(1);
+            let mut acc = 0;
+            for (v, n) in hist.iter().enumerate() {
+                acc += n;
+                if acc >= target {
+                    return v as i32;
+                }
+            }
+            255
+        }
+    })
+}
+
+/// Black and white point of a page: brightness at or below `black` becomes
+/// black, at or above `white` becomes white, values between are stretched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Levels {
+    pub black: u8,
+    pub white: u8,
+}
+
+impl Levels {
+    /// Leaves the page unchanged.
+    pub const NONE: Levels = Levels { black: 0, white: 255 };
+
+    pub fn lut(self) -> [u8; 256] {
+        let (b, w) = (self.black as f32, (self.white.max(self.black + 1)) as f32);
+        std::array::from_fn(|v| ((v as f32 - b) * 255.0 / (w - b)).round().clamp(0.0, 255.0) as u8)
+    }
+}
+
+/// Automatic contrast for one page: the brightest paper becomes white and the
+/// darkest ink black (ignoring 1 % outliers at either end). Blank, very faint
+/// or very dark pages are stretched only as far as is safe.
+pub fn auto_levels(img: &DynamicImage) -> Levels {
+    let Some(percentile) = brightness_percentiles(img) else { return Levels::NONE };
+    let white = percentile(0.95);
+    let black = percentile(0.01);
+    if white < 64 {
+        // Mostly dark (photo, wrong side up): leave it.
+        return Levels::NONE;
+    }
+    // Too little contrast to tell ink from paper: brighten the paper only,
+    // so noise and paper texture are not blown up.
+    let black = if white - black < 60 { 0 } else { black };
+    Levels { black: black as u8, white: white as u8 }
+}
+
+/// Applies `levels` to every channel of a page (colour stays colour).
+pub fn apply_levels(img: &DynamicImage, levels: Levels) -> DynamicImage {
+    let lut = levels.lut();
+    match img {
+        DynamicImage::ImageLuma8(g) => {
+            let mut g = g.clone();
+            g.pixels_mut().for_each(|p| p.0[0] = lut[p.0[0] as usize]);
+            DynamicImage::ImageLuma8(g)
+        }
+        other => {
+            let mut rgb = other.to_rgb8();
+            rgb.pixels_mut().for_each(|p| p.0 = p.0.map(|c| lut[c as usize]));
+            DynamicImage::ImageRgb8(rgb)
+        }
+    }
+}
+
 /// Lookup table for brightness and contrast, both −100…100 (0 = unchanged).
 /// Contrast stretches around mid-gray, brightness shifts the result.
 pub fn tone_lut(brightness: f32, contrast: f32) -> [u8; 256] {
@@ -277,9 +339,10 @@ pub fn tone_lut(brightness: f32, contrast: f32) -> [u8; 256] {
     std::array::from_fn(|v| ((v as f32 - 128.0) * factor + 128.0 + shift).round().clamp(0.0, 255.0) as u8)
 }
 
-/// Applies brightness and contrast to a grayscale page.
-pub fn adjust_gray(img: &DynamicImage, brightness: f32, contrast: f32) -> DynamicImage {
-    let lut = tone_lut(brightness, contrast);
+/// Turns a page into grayscale and applies `levels`, then brightness and contrast.
+pub fn adjust_gray(img: &DynamicImage, levels: Levels, brightness: f32, contrast: f32) -> DynamicImage {
+    let (first, then) = (levels.lut(), tone_lut(brightness, contrast));
+    let lut: [u8; 256] = std::array::from_fn(|v| then[first[v] as usize]);
     let mut gray = img.to_luma8();
     gray.pixels_mut().for_each(|p| p.0[0] = lut[p.0[0] as usize]);
     DynamicImage::ImageLuma8(gray)
@@ -414,6 +477,27 @@ mod tests {
             assert!((fix + tilt).abs() <= 0.1, "tilt {tilt}: correction {fix}");
         }
         assert_eq!(detect_skew(&text_page(240, 240, 0.0), 5.0), None, "blank page");
+    }
+
+    #[test]
+    fn auto_levels_stretch_paper_to_white_and_ink_to_black() {
+        // Grayish paper with dull gray text.
+        let page = text_page(200, 90, 0.05);
+        let l = auto_levels(&page);
+        assert!(l.black >= 84 && l.black <= 100, "{l:?}");
+        assert!(l.white >= 200 && l.white <= 210, "{l:?}");
+        let out = apply_levels(&page, l).into_luma8();
+        let paper = out.get_pixel(500, 30).0[0];
+        let ink = out.get_pixel(100, 5).0[0];
+        assert!(paper >= 240 && ink <= 15, "paper {paper}, ink {ink}");
+        // A blank page only gets its paper brightened, noise is not stretched to black.
+        let blank = auto_levels(&text_page(220, 220, 0.0));
+        assert_eq!(blank.black, 0);
+        // Colour pages keep their colour.
+        let rgb = DynamicImage::ImageRgb8(RgbImage::from_pixel(10, 10, Rgb([200, 100, 50])));
+        let out = apply_levels(&rgb, Levels { black: 50, white: 200 }).into_rgb8();
+        assert_eq!(out.get_pixel(0, 0).0, [255, 85, 0]);
+        assert_eq!(Levels::NONE.lut()[77], 77);
     }
 
     #[test]

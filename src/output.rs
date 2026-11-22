@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::{DynamicImage, ExtendedColorType};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,6 +34,9 @@ pub struct ScannedDocument {
     pub pages_per_doc: usize,
     /// Whether page edges were looked for while scanning.
     pub edges_detected: bool,
+    /// Rotation in degrees (clockwise) that straightens the lines of text,
+    /// per (page, auto-cropped variant); filled by [`Self::detect_skew`].
+    pub skew: HashMap<(usize, bool), f32>,
 }
 
 impl ScannedDocument {
@@ -50,7 +53,32 @@ impl ScannedDocument {
             pages,
             pages_per_doc: pages_per_doc.max(1),
             edges_detected: true,
+            skew: HashMap::new(),
         })
+    }
+
+    /// Measures how far the text on every page is tilted, for the full scan
+    /// and for the auto-cropped variant. Pages without clear lines of text
+    /// get no entry.
+    pub fn detect_skew(&mut self, max_degrees: f32, progress: &dyn Fn(String)) {
+        let total = self.pages.len();
+        for (i, page) in self.pages.iter().enumerate() {
+            progress(format!("Straightening page {} of {total}…", i + 1));
+            let variants = [(false, Some(&page.full)), (true, page.cropped.as_ref())];
+            for (crop, img) in variants {
+                let Some(img) = img else { continue };
+                if let Some(deg) = processing::detect_skew(img, max_degrees) {
+                    if deg != 0.0 {
+                        self.skew.insert((i, crop), deg);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Number of pages whose text was found to be tilted.
+    pub fn skewed_count(&self) -> usize {
+        self.skew.keys().map(|k| k.0).collect::<HashSet<_>>().len()
     }
 
     /// Number of documents (sheets) in the scan.
@@ -133,8 +161,11 @@ pub enum Tone {
     /// of the settings (automatic threshold for black & white).
     #[default]
     None,
-    /// Grayscale with brightness and contrast, both −100…100.
-    Adjust { brightness: f32, contrast: f32 },
+    /// Colour page with its levels stretched (automatic contrast).
+    Levels(processing::Levels),
+    /// Grayscale with `levels` (automatic contrast, or [`processing::Levels::NONE`])
+    /// and then brightness and contrast, both −100…100.
+    Adjust { brightness: f32, contrast: f32, levels: processing::Levels },
     /// Black & white: pixels darker than this level become black.
     Threshold(u8),
 }
@@ -143,7 +174,10 @@ impl Tone {
     pub fn apply<'a>(self, img: &'a DynamicImage) -> Cow<'a, DynamicImage> {
         match self {
             Tone::None => Cow::Borrowed(img),
-            Tone::Adjust { brightness, contrast } => Cow::Owned(processing::adjust_gray(img, brightness, contrast)),
+            Tone::Levels(levels) => Cow::Owned(processing::apply_levels(img, levels)),
+            Tone::Adjust { brightness, contrast, levels } => {
+                Cow::Owned(processing::adjust_gray(img, levels, brightness, contrast))
+            }
             Tone::Threshold(level) => Cow::Owned(processing::threshold(img, level)),
         }
     }
@@ -384,8 +418,17 @@ pub fn build(
         let img = doc.page(i, settings.auto_crop);
         let edit = edits.get(i).copied().unwrap_or_default();
         let tone = match (edit.tone, settings.color) {
-            (Tone::None, ColorMode::BlackWhite) => Tone::Threshold(processing::auto_threshold(img)),
-            (Tone::None, ColorMode::Gray) => Tone::Adjust { brightness: settings.brightness, contrast: settings.contrast },
+            (Tone::None, ColorMode::BlackWhite) => Tone::Threshold(if settings.auto_contrast {
+                processing::auto_threshold(img)
+            } else {
+                processing::DEFAULT_THRESHOLD
+            }),
+            (Tone::None, ColorMode::Gray) => Tone::Adjust {
+                brightness: settings.brightness,
+                contrast: settings.contrast,
+                levels: if settings.auto_contrast { processing::auto_levels(img) } else { processing::Levels::NONE },
+            },
+            (Tone::None, ColorMode::Color) if settings.auto_contrast => Tone::Levels(processing::auto_levels(img)),
             (t, _) => t,
         };
         let bilevel = matches!(tone, Tone::Threshold(_));
@@ -638,7 +681,10 @@ mod tests {
         let doc = bar_doc();
         let s = ScanSettings { format: OutputFormat::Png, color: ColorMode::Gray, ..Default::default() };
         let groups = output_groups(&doc, &s, &HashSet::new());
-        let edit = PageEdit { tone: Tone::Adjust { brightness: -20.0, contrast: 0.0 }, ..Default::default() };
+        let edit = PageEdit {
+            tone: Tone::Adjust { brightness: -20.0, contrast: 0.0, levels: processing::Levels::NONE },
+            ..Default::default()
+        };
         let built = build(&doc, &s, &[edit], &groups, &|_| {}).unwrap();
         let out = image::open(&built.files[0]).unwrap().into_luma8();
         assert_eq!(out.get_pixel(100, 20).0[0], 235 - 26);

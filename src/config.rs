@@ -120,6 +120,11 @@ pub struct ScanSettings {
     pub detect_edges: bool,
     /// Crop / straighten the page along its detected edges.
     pub auto_crop: bool,
+    /// Straighten every page along its lines of text while scanning.
+    pub auto_rotate: bool,
+    /// Per-page automatic contrast: levels stretch for colour and grayscale,
+    /// automatic threshold for black & white.
+    pub auto_contrast: bool,
     pub jpeg_quality: u8,
     /// Leave out empty pages (e.g. blank backs in duplex scans).
     pub skip_blank: bool,
@@ -142,6 +147,8 @@ impl Default for ScanSettings {
             ocr_lang: "deu+eng".into(),
             detect_edges: true,
             auto_crop: true,
+            auto_rotate: false,
+            auto_contrast: true,
             jpeg_quality: 85,
             skip_blank: true,
             combine_pdf: true,
