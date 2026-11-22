@@ -70,9 +70,14 @@ impl Section {
 }
 
 const SECTION_GAP: f32 = 14.0;
+/// Badge of a finished step.
+const STEP_DONE: Color32 = Color32::from_rgb(60, 160, 90);
 /// Title bars of the subpanels in the preview section.
-const SUBPANEL_BAR: Color32 = Color32::from_gray(40);
-const SUBPANEL_TITLE: Color32 = Color32::from_gray(235);
+/// Dark theme: lighter than any button, so the bars stand out most.
+const SUBPANEL_BAR_DARK: Color32 = Color32::from_gray(96);
+/// Light theme: a dark bar against the light buttons and background.
+const SUBPANEL_BAR_LIGHT: Color32 = Color32::from_gray(70);
+const SUBPANEL_TITLE: Color32 = Color32::WHITE;
 const SUBPANEL_ACCENT: Color32 = Color32::from_rgb(90, 160, 230);
 const MAX_ROTATION: f32 = 5.0;
 const GRID_SPACING: f32 = 40.0;
@@ -438,7 +443,7 @@ impl ScanApp {
     fn discard_document(&mut self) {
         self.doc = None; // drops the temporary folder
         if matches!(self.open_section, Some(Section::Preview | Section::Save)) {
-            self.open_section = Some(Section::Scan);
+            self.open_section = Some(if self.config.scanner_id.is_some() { Section::Scan } else { Section::Scanner });
         }
         self.textures.clear();
         self.manual_crops.clear();
@@ -726,6 +731,26 @@ impl ScanApp {
     // ---- left panel -----------------------------------------------------------------
 
     /// One-line summary shown next to a section title.
+    /// A step can be opened once the steps before it are done: a scanner is
+    /// chosen for scanning, a scan exists for preview and saving.
+    fn step_available(&self, section: Section) -> bool {
+        match section {
+            Section::Scanner => true,
+            Section::Scan => self.config.scanner_id.is_some(),
+            Section::Preview | Section::Save => self.doc.is_some(),
+        }
+    }
+
+    /// Steps that are finished and get a check mark.
+    fn step_done(&self, section: Section) -> bool {
+        match section {
+            Section::Scanner => self.config.scanner_id.is_some(),
+            Section::Scan => self.doc.is_some(),
+            Section::Preview => self.doc.is_some() && self.open_section == Some(Section::Save),
+            Section::Save => false,
+        }
+    }
+
     fn section_summary(&self, section: Section) -> String {
         match section {
             Section::Scanner => self
@@ -755,34 +780,50 @@ impl ScanApp {
 
     /// A collapsible section; only `self.open_section` is expanded.
     fn section(&mut self, ui: &mut egui::Ui, section: Section, add_body: impl FnOnce(&mut Self, &mut egui::Ui)) {
-        let open = self.open_section == Some(section);
+        let available = self.step_available(section);
+        let done = self.step_done(section);
+        let open = available && self.open_section == Some(section);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
-        if resp.clicked() {
+        if available && resp.clicked() {
             self.open_section = if open { None } else { Some(section) };
         }
         let visuals = ui.style().interact_selectable(&resp, open);
-        let bg = if resp.hovered() || open { visuals.weak_bg_fill } else { Color32::TRANSPARENT };
+        let bg = if available && (resp.hovered() || open) { visuals.weak_bg_fill } else { Color32::TRANSPARENT };
         ui.painter().rect_filled(rect, 6.0, bg);
-        let openness = ui.ctx().animate_bool(resp.id, open);
-        let arrow_center = egui::pos2(rect.left() + 14.0, rect.center().y);
-        egui::collapsing_header::paint_default_icon(
-            ui,
-            openness,
-            &resp.clone().with_new_rect(Rect::from_center_size(arrow_center, Vec2::splat(10.0))),
-        );
-        let title = egui::WidgetText::from(RichText::new(format!("{}  {}", section as u8, section.title())).heading().strong())
+
+        // Step badge: blue number = can be done now, green check = done,
+        // gray outline = locked until the steps before it are done.
+        let painter = ui.painter();
+        let center = egui::pos2(rect.left() + 18.0, rect.center().y);
+        let radius = 11.0;
+        let muted = ui.visuals().weak_text_color().gamma_multiply(0.6);
+        let (mark, mark_color) = if done && !open {
+            painter.circle_filled(center, radius, STEP_DONE);
+            ("✔".to_string(), Color32::WHITE)
+        } else if available {
+            painter.circle_filled(center, radius, SUBPANEL_ACCENT);
+            ((section as u8).to_string(), Color32::WHITE)
+        } else {
+            painter.circle_stroke(center, radius - 0.5, egui::Stroke::new(1.5, muted));
+            ((section as u8).to_string(), muted)
+        };
+        painter.text(center, egui::Align2::CENTER_CENTER, mark, egui::FontId::proportional(13.0), mark_color);
+
+        let title_color = if available { ui.visuals().strong_text_color() } else { muted };
+        let title = egui::WidgetText::from(RichText::new(section.title()).heading().strong())
             .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Heading);
-        let title_pos = egui::pos2(rect.left() + 28.0, rect.center().y - title.size().y / 2.0);
+        let title_pos = egui::pos2(rect.left() + 38.0, rect.center().y - title.size().y / 2.0);
         let title_right = title_pos.x + title.size().x;
-        ui.painter().galley(title_pos, title, ui.visuals().strong_text_color());
+        ui.painter().galley(title_pos, title, title_color);
         if !open {
             let max = (rect.right() - 8.0 - (title_right + 14.0)).max(0.0);
-            let summary = egui::WidgetText::from(RichText::new(self.section_summary(section)).weak())
+            let text = if available { self.section_summary(section) } else { String::new() };
+            let summary = egui::WidgetText::from(RichText::new(text).weak())
                 .into_galley(ui, Some(egui::TextWrapMode::Truncate), max, egui::TextStyle::Body);
             let pos = egui::pos2(rect.right() - 8.0 - summary.size().x, rect.center().y - summary.size().y / 2.0);
-            ui.painter().galley(pos, summary, ui.visuals().weak_text_color());
+            ui.painter().galley(pos, summary, if available { ui.visuals().weak_text_color() } else { muted });
         }
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = if available { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), resp.id.with("body"), open);
         state.set_open(open);
         state.show_body_unindented(ui, |ui| {
@@ -1546,16 +1587,16 @@ impl ScanApp {
 
 /// The page texture drawn into `rect`, turned clockwise by `degrees` around its centre.
 /// A titled, framed group of related controls inside a sidebar section.
-/// Gives buttons a lighter fill and a visible outline in both themes, so they
-/// stand apart from the flat, dark subpanel bars.
+/// Gives buttons a visible outline in both themes and, in the dark theme, a
+/// fill that stays darker than the subpanel bars.
 fn apply_style(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
         let dark = style.visuals.dark_mode;
         let w = &mut style.visuals.widgets;
         let (fill, hover, active, stroke, hover_stroke) = if dark {
-            (78, 96, 110, 120, 160)
+            (50, 62, 74, 82, 120)
         } else {
-            (250, 236, 222, 165, 120)
+            (246, 234, 222, 165, 120)
         };
         w.inactive.weak_bg_fill = Color32::from_gray(fill);
         w.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_gray(stroke));
@@ -1574,17 +1615,18 @@ fn subpanel(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(4.0);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        // Flat and darker than any button, with an accent stripe on the left,
-        // so a bar never reads as something to click.
+        // Flat, full width and more prominent than any button, with an accent
+        // stripe on the left, so a bar never reads as something to click.
+        let fill = if ui.visuals().dark_mode { SUBPANEL_BAR_DARK } else { SUBPANEL_BAR_LIGHT };
         let bar = egui::Frame::new()
-            .fill(SUBPANEL_BAR)
-            .inner_margin(egui::Margin { left: 12, right: 8, top: 5, bottom: 5 })
+            .fill(fill)
+            .inner_margin(egui::Margin { left: 14, right: 8, top: 7, bottom: 7 })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(title).size(15.0).strong().color(SUBPANEL_TITLE));
+                ui.label(RichText::new(title).size(16.0).strong().color(SUBPANEL_TITLE));
             });
         let r = bar.response.rect;
-        ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(4.0, r.height())), 0.0, SUBPANEL_ACCENT);
+        ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(5.0, r.height())), 0.0, SUBPANEL_ACCENT);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(4, 0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
@@ -2120,6 +2162,11 @@ mod tests {
         let mut app = ScanApp::with_config(Config::default());
         app.persist = false;
         assert_eq!(app.open_section, Some(Section::Scanner), "no scanner chosen yet");
+        // Later steps are locked until the ones before them are done.
+        assert!(!app.step_available(Section::Scan) && !app.step_available(Section::Preview));
+        app.config.scanner_id = Some("x".into());
+        assert!(app.step_available(Section::Scan) && app.step_done(Section::Scanner));
+        assert!(!app.step_available(Section::Save), "nothing scanned yet");
         let page = || ScannedPage {
             full: image::DynamicImage::ImageRgb8(image::RgbImage::new(20, 30)),
             cropped: None,
@@ -2127,9 +2174,11 @@ mod tests {
         };
         app.show_document(ScannedDocument::new(vec![page()], 75, 1).unwrap());
         assert_eq!(app.open_section, Some(Section::Preview), "preview opens after scanning");
+        assert!(app.step_done(Section::Scan) && app.step_available(Section::Save));
         app.open_section = Some(Section::Save);
         app.discard_document();
         assert_eq!(app.open_section, Some(Section::Scan), "back to scanning afterwards");
+        assert!(!app.step_available(Section::Preview), "locked again without a scan");
 
         // Clicking a header opens it and closes the others.
         let ctx = egui::Context::default();
