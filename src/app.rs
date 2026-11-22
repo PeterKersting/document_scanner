@@ -1001,7 +1001,7 @@ impl ScanApp {
         let total = visible.len();
         let Some(pos) = visible.iter().position(|&p| p == self.page) else {
             ui.colored_label(WARN, "All pages are deleted.");
-            if ui.add_enabled(!busy, egui::Button::new("↶  Undo delete")).clicked() {
+            if ui.add_enabled(!busy, egui::Button::new("↶  Undo delete").min_size(cell(ui, 1))).clicked() {
                 self.undo_delete();
             }
             return;
@@ -1010,25 +1010,27 @@ impl ScanApp {
         subpanel(ui, "Page", |ui| {
             if total > 1 {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(pos > 0, egui::Button::new("‹ Prev")).on_hover_text("Previous page (←)").clicked() {
+                    let c = cell(ui, 3);
+                    if ui.add_enabled(pos > 0, egui::Button::new("‹ Prev").min_size(c)).on_hover_text("Previous page (←)").clicked() {
                         self.step_page(-1);
                     }
-                    ui.label(RichText::new(format!("Page {} of {total}", pos + 1)).strong());
-                    if ui.add_enabled(pos + 1 < total, egui::Button::new("Next ›")).on_hover_text("Next page (→)").clicked() {
+                    ui.add_sized(c, egui::Label::new(RichText::new(format!("Page {} of {total}", pos + 1)).strong()));
+                    if ui.add_enabled(pos + 1 < total, egui::Button::new("Next ›").min_size(c)).on_hover_text("Next page (→)").clicked() {
                         self.step_page(1);
                     }
                 });
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.horizontal(|ui| {
+                        let c = cell(ui, 2);
                         if ui
-                            .add_enabled(pos > 0, egui::Button::new("⏴ Move earlier"))
+                            .add_enabled(pos > 0, egui::Button::new("⏴ Move earlier").min_size(c))
                             .on_hover_text("Move this page one place earlier (Shift + ←)")
                             .clicked()
                         {
                             self.move_page(-1);
                         }
                         if ui
-                            .add_enabled(pos + 1 < total, egui::Button::new("Move later ⏵"))
+                            .add_enabled(pos + 1 < total, egui::Button::new("Move later ⏵").min_size(c))
                             .on_hover_text("Move this page one place later (Shift + →)")
                             .clicked()
                         {
@@ -1036,7 +1038,7 @@ impl ScanApp {
                         }
                     });
                     if ui
-                        .button("⇅  Reverse page order")
+                        .add(egui::Button::new("⇅  Reverse page order").min_size(cell(ui, 1)))
                         .on_hover_text("Put the last page first, e.g. for a stack scanned back to front")
                         .clicked()
                     {
@@ -1054,11 +1056,12 @@ impl ScanApp {
             }
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("🗑  Delete page").on_hover_text("Remove this page from the scan (Delete key)").clicked() {
+                    let c = cell(ui, 2);
+                    if ui.add(egui::Button::new("🗑  Delete page").min_size(c)).on_hover_text("Remove this page from the scan (Delete key)").clicked() {
                         self.delete_current_page();
                     }
                     if ui
-                        .add_enabled(!self.deleted.is_empty(), egui::Button::new("↶  Undo delete"))
+                        .add_enabled(!self.deleted.is_empty(), egui::Button::new("↶  Undo delete").min_size(c))
                         .on_hover_text("Bring back the last deleted page")
                         .clicked()
                     {
@@ -1074,17 +1077,21 @@ impl ScanApp {
 
         subpanel(ui, "Zoom", |ui| {
             ui.horizontal(|ui| {
-                if ui.button(" − ").on_hover_text("Zoom out (−)").clicked() {
+                let c = cell(ui, 3);
+                if ui.add(egui::Button::new("−").min_size(c)).on_hover_text("Zoom out (−)").clicked() {
                     self.zoom_request = Some(1.0 / 1.25);
                 }
-                ui.label(format!("{:.0} %", self.view.zoom * 100.0));
-                if ui.button(" + ").on_hover_text("Zoom in (+)").clicked() {
+                ui.add_sized(c, egui::Label::new(RichText::new(format!("{:.0} %", self.view.zoom * 100.0)).strong()));
+                if ui.add(egui::Button::new("+").min_size(c)).on_hover_text("Zoom in (+)").clicked() {
                     self.zoom_request = Some(1.25);
                 }
-                if ui.button("Fit").on_hover_text("Fit page in window (0)").clicked() {
+            });
+            ui.horizontal(|ui| {
+                let c = cell(ui, 2);
+                if ui.add(egui::Button::new("Fit").min_size(c)).on_hover_text("Fit page in window (0)").clicked() {
                     self.view.fit = true;
                 }
-                if ui.button("100 %").on_hover_text("Actual pixels (1)").clicked() {
+                if ui.add(egui::Button::new("100 %").min_size(c)).on_hover_text("Actual pixels (1)").clicked() {
                     self.zoom_request = Some(1.0 / self.view.zoom);
                 }
             });
@@ -1113,17 +1120,18 @@ impl ScanApp {
             let key = self.page_key(self.page);
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal(|ui| {
+                    let c = cell(ui, 2);
                     if self.crop_mode {
-                        if ui.button("✔  Done cropping").clicked() {
+                        if ui.add(egui::Button::new("✔  Done").min_size(c)).on_hover_text("Finish cropping").clicked() {
                             self.crop_mode = false;
                             self.view.fit = true;
                         }
-                    } else if ui.button("✂  Crop…").on_hover_text("Cut away parts of this page").clicked() {
+                    } else if ui.add(egui::Button::new("✂  Crop…").min_size(c)).on_hover_text("Cut away parts of this page").clicked() {
                         self.crop_mode = true;
                         self.view.fit = true;
                     }
                     let has_crop = self.manual_crops.contains_key(&key);
-                    if ui.add_enabled(has_crop, egui::Button::new("Reset crop")).clicked() {
+                    if ui.add_enabled(has_crop, egui::Button::new("Reset crop").min_size(c)).clicked() {
                         self.manual_crops.remove(&key);
                         self.view.fit = true;
                     }
@@ -1153,10 +1161,11 @@ impl ScanApp {
         subpanel(ui, "Rotation", |ui| {
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("⟲ 90°").on_hover_text("Turn this page counter-clockwise (Shift+R)").clicked() {
+                    let c = cell(ui, 2);
+                    if ui.add(egui::Button::new("⟲ 90°").min_size(c)).on_hover_text("Turn this page counter-clockwise (Shift+R)").clicked() {
                         self.turn_page(false);
                     }
-                    if ui.button("⟳ 90°").on_hover_text("Turn this page clockwise (R)").clicked() {
+                    if ui.add(egui::Button::new("⟳ 90°").min_size(c)).on_hover_text("Turn this page clockwise (R)").clicked() {
                         self.turn_page(true);
                     }
                 });
@@ -1174,13 +1183,14 @@ impl ScanApp {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("⟲ 0.1°").on_hover_text("Turn counter-clockwise ([)").clicked() {
+                    let c = cell(ui, 3);
+                    if ui.add(egui::Button::new("⟲ 0.1°").min_size(c)).on_hover_text("Turn counter-clockwise ([)").clicked() {
                         self.set_rotation(rot - 0.1);
                     }
-                    if ui.button("⟳ 0.1°").on_hover_text("Turn clockwise (])").clicked() {
+                    if ui.add(egui::Button::new("⟳ 0.1°").min_size(c)).on_hover_text("Turn clockwise (])").clicked() {
                         self.set_rotation(rot + 0.1);
                     }
-                    if ui.add_enabled(rot != 0.0, egui::Button::new("Reset")).clicked() {
+                    if ui.add_enabled(rot != 0.0, egui::Button::new("Reset").min_size(c)).clicked() {
                         self.set_rotation(0.0);
                     }
                 });
@@ -1215,10 +1225,12 @@ impl ScanApp {
                 });
                 let s = &mut self.config.settings;
                 let changed = s.brightness != 0.0 || s.contrast != 0.0;
-                if ui.add_enabled(changed, egui::Button::new("Reset brightness & contrast")).clicked() {
+                let full = cell(ui, 1);
+                if ui.add_enabled(changed, egui::Button::new("Reset brightness & contrast").min_size(full)).clicked() {
                     s.brightness = 0.0;
                     s.contrast = 0.0;
-                }                if s.auto_contrast {
+                }
+                if s.auto_contrast {
                     ui.small("Added on top of the per-page Auto contrast.");
                 }
             }
@@ -1239,9 +1251,10 @@ impl ScanApp {
                     }
                 });
                 ui.horizontal(|ui| {
+                    let c = cell(ui, 2);
                     let reset = if self.config.settings.auto_contrast { "Automatic" } else { "Default" };
                     if ui
-                        .add_enabled(manual.is_some(), egui::Button::new(reset))
+                        .add_enabled(manual.is_some(), egui::Button::new(reset).min_size(c))
                         .on_hover_text(format!("Back to the {} level for this page ({default})", reset.to_lowercase()))
                         .clicked()
                     {
@@ -1249,7 +1262,7 @@ impl ScanApp {
                     }
                     let others = self.visible_pages();
                     if ui
-                        .add_enabled(others.len() > 1, egui::Button::new("Use for all pages"))
+                        .add_enabled(others.len() > 1, egui::Button::new("Apply to all").min_size(c))
                         .on_hover_text("Set this level on every page")
                         .clicked()
                     {
@@ -1662,6 +1675,15 @@ fn apply_style(ctx: &egui::Context) {
             v.corner_radius = egui::CornerRadius::same(6);
         }
     });
+}
+
+/// Size of one of `n` equal cells spanning the full width of `ui`. Rows of
+/// buttons use it so they line up across the panel: two buttons take half
+/// the width each, three a third, a single button all of it.
+fn cell(ui: &egui::Ui, n: usize) -> Vec2 {
+    let gap = ui.spacing().item_spacing.x;
+    let w = ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).floor();
+    Vec2::new(w.max(0.0), ui.spacing().interact_size.y)
 }
 
 /// A group of related controls inside a sidebar section, headed by a dark
@@ -2291,3 +2313,4 @@ mod tests {
         assert_eq!(app.open_section, None, "clicking the open header closes it");
     }
 }
+
