@@ -30,8 +30,9 @@ pub struct ScannedDocument {
     pub temp: tempfile::TempDir,
     pub resolution: u32,
     pub pages: Vec<ScannedPage>,
-    /// Pages per document: 2 for duplex feeder scans (front + back), else 1.
-    pub pages_per_doc: usize,
+    /// Document (sheet) number of every page: duplex feeder scans pair front
+    /// and back, pages added on the flatbed join the last document.
+    pub doc_of: Vec<usize>,
     /// Whether page edges were looked for while scanning.
     pub edges_detected: bool,
     /// Rotation in degrees (clockwise) that straightens the lines of text,
@@ -44,14 +45,14 @@ impl ScannedDocument {
     pub fn new(pages: Vec<ScannedPage>, resolution: u32, pages_per_doc: usize) -> Result<Self> {
         let temp = tempfile::Builder::new().prefix("scandesk-").tempdir()?;
         for (i, page) in pages.iter().enumerate() {
-            let path = temp.path().join(format!("scan-{:03}.jpg", i + 1));
-            std::fs::write(&path, encode_jpeg(&page.full, 95, resolution)?)?;
+            write_raw_page(temp.path(), i, page, resolution)?;
         }
+        let per_doc = pages_per_doc.max(1);
         Ok(Self {
             temp,
             resolution,
+            doc_of: (0..pages.len()).map(|i| i / per_doc).collect(),
             pages,
-            pages_per_doc: pages_per_doc.max(1),
             edges_detected: true,
             skew: HashMap::new(),
         })
@@ -81,25 +82,40 @@ impl ScannedDocument {
         self.skew.keys().map(|k| k.0).collect::<HashSet<_>>().len()
     }
 
+    /// Adds the pages of a further scan to the end of the last document
+    /// (e.g. the next page of a letter scanned on the flatbed). Returns the
+    /// indices of the new pages.
+    pub fn append(&mut self, more: ScannedDocument) -> Result<std::ops::Range<usize>> {
+        let start = self.pages.len();
+        let last_doc = self.doc_of.last().copied().unwrap_or(0);
+        for (k, page) in more.pages.iter().enumerate() {
+            write_raw_page(self.temp.path(), start + k, page, self.resolution)?;
+        }
+        for ((i, crop), deg) in more.skew {
+            self.skew.insert((start + i, crop), deg);
+        }
+        self.doc_of.extend(std::iter::repeat_n(last_doc, more.pages.len()));
+        self.pages.extend(more.pages);
+        self.edges_detected |= more.edges_detected;
+        Ok(start..self.pages.len())
+    }
+
     /// Number of documents (sheets) in the scan.
     pub fn doc_count(&self) -> usize {
-        self.pages.len().div_ceil(self.pages_per_doc)
+        self.doc_of.last().map_or(0, |d| d + 1)
     }
 
     /// Page indices of each document, leaving out pages the user deleted and
     /// optionally blank pages (documents that end up empty are dropped).
     pub fn documents(&self, skip_blank: bool, deleted: &HashSet<usize>) -> Vec<Vec<usize>> {
-        (0..self.pages.len())
-            .collect::<Vec<_>>()
-            .chunks(self.pages_per_doc)
-            .map(|c| {
-                c.iter()
-                    .copied()
-                    .filter(|i| !deleted.contains(i) && !(skip_blank && self.pages[*i].blank))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|d| !d.is_empty())
-            .collect()
+        let mut docs = vec![Vec::new(); self.doc_count()];
+        for (i, &d) in self.doc_of.iter().enumerate() {
+            if !deleted.contains(&i) && !(skip_blank && self.pages[i].blank) {
+                docs[d].push(i);
+            }
+        }
+        docs.retain(|d| !d.is_empty());
+        docs
     }
 
     pub fn blank_count(&self) -> usize {
@@ -117,6 +133,13 @@ impl ScannedDocument {
     pub fn edges_found(&self) -> usize {
         self.pages.iter().filter(|p| p.cropped.is_some()).count()
     }
+}
+
+/// Keeps a copy of a raw scanned page in the document's temporary folder.
+fn write_raw_page(dir: &Path, i: usize, page: &ScannedPage, resolution: u32) -> Result<()> {
+    let path = dir.join(format!("scan-{:03}.jpg", i + 1));
+    std::fs::write(&path, encode_jpeg(&page.full, 95, resolution)?)?;
+    Ok(())
 }
 
 /// Crops an image to a normalised rectangle `[x0, y0, x1, y1]` (0…1).
@@ -594,6 +617,26 @@ mod tests {
             })
             .collect();
         ScannedDocument::new(pages, 75, pages_per_doc).unwrap()
+    }
+
+    #[test]
+    fn appended_pages_join_the_last_document() {
+        let mut doc = test_doc(&[false], 1);
+        let mut more = test_doc(&[false, false], 1);
+        more.skew.insert((1, false), 1.5);
+        assert_eq!(doc.append(more).unwrap(), 1..3);
+        assert_eq!(doc.pages.len(), 3);
+        assert_eq!(doc.doc_count(), 1);
+        assert_eq!(doc.documents(false, &HashSet::new()), vec![vec![0, 1, 2]]);
+        assert_eq!(doc.skew.get(&(2, false)), Some(&1.5));
+        assert!(doc.temp.path().join("scan-003.jpg").is_file());
+        // Separate PDFs: still one file, as it is one document.
+        let s = ScanSettings { combine_pdf: false, ..Default::default() };
+        assert_eq!(output_groups(&doc, &s, &HashSet::new()), vec![vec![0, 1, 2]]);
+        // After a duplex scan the extra pages join the last sheet.
+        let mut duplex = test_doc(&[false; 4], 2);
+        duplex.append(test_doc(&[false], 1)).unwrap();
+        assert_eq!(duplex.documents(false, &HashSet::new()), vec![vec![0, 1], vec![2, 3, 4]]);
     }
 
     #[test]

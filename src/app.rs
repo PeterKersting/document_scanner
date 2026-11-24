@@ -18,6 +18,8 @@ use std::time::Duration;
 enum JobMsg {
     Progress(String),
     Scanned(Result<ScannedDocument, String>),
+    /// Further pages to add to the current document.
+    ScannedMore(Result<ScannedDocument, String>),
     Built(Result<BuiltOutput, String>),
 }
 
@@ -337,6 +339,14 @@ impl ScanApp {
                     Err(e) => self.message = Some((e, MsgKind::Error)),
                 }
             }
+            Some(JobMsg::ScannedMore(r)) => {
+                self.job = None;
+                self.status.clear();
+                match r {
+                    Ok(more) => self.append_pages(more),
+                    Err(e) => self.message = Some((e, MsgKind::Error)),
+                }
+            }
             Some(JobMsg::Built(r)) => {
                 self.job = None;
                 self.status.clear();
@@ -349,21 +359,35 @@ impl ScanApp {
         }
     }
 
-    fn start_scan(&mut self, ctx: &egui::Context) {
+    /// True if further pages can be scanned on the flatbed and added to the
+    /// current document.
+    fn can_add_pages(&self) -> bool {
+        self.doc.is_some() && self.config.settings.source == Source::Flatbed
+    }
+
+    /// Scans a new document, or with `add` the next page(s) of the current one.
+    fn start_scan(&mut self, ctx: &egui::Context, add: bool) {
         let Some(scanner) = self.selected_scanner().cloned() else {
             self.message = Some(("No scanner selected.".into(), MsgKind::Error));
             return;
         };
-        self.discard_document();
-        self.message = None;
+        let add = add && self.can_add_pages();
         // Always scan in colour: the selected colour mode is applied to the
         // preview and when saving, so it can still be changed after scanning.
         let mut settings = self.config.settings.clone();
         settings.color = ColorMode::Color;
+        if add {
+            // All pages of one document share the resolution of the first scan.
+            settings.resolution = self.doc.as_ref().map_or(settings.resolution, |d| d.resolution);
+            self.crop_mode = false;
+        } else {
+            self.discard_document();
+        }
+        self.message = None;
         let caps = self.caps.clone();
         let (tx, rx) = channel();
         let ctx = ctx.clone();
-        self.status = "Starting scan…".into();
+        self.status = if add { "Scanning next page…".into() } else { "Starting scan…".into() };
         std::thread::spawn(move || {
             let progress = |s: String| {
                 let _ = tx.send(JobMsg::Progress(s));
@@ -390,7 +414,7 @@ impl ScanApp {
                 Ok(doc)
             };
             let result = run().map_err(|e| format!("{e:#}"));
-            let _ = tx.send(JobMsg::Scanned(result));
+            let _ = tx.send(if add { JobMsg::ScannedMore(result) } else { JobMsg::Scanned(result) });
             ctx.request_repaint();
         });
         self.job = Some(rx);
@@ -442,6 +466,45 @@ impl ScanApp {
         }
         self.message = Some((text, MsgKind::Info));
         self.doc = Some(Arc::new(doc));
+    }
+
+    /// Adds freshly scanned pages to the end of the current document and
+    /// shows the first of them.
+    fn append_pages(&mut self, more: ScannedDocument) {
+        let Some(doc) = self.doc.as_mut().and_then(Arc::get_mut) else {
+            self.message = Some(("Could not add the page – please try again.".into(), MsgKind::Error));
+            return;
+        };
+        let added = match doc.append(more) {
+            Ok(r) => r,
+            Err(e) => {
+                self.message = Some((format!("Could not add the page: {e:#}"), MsgKind::Error));
+                return;
+            }
+        };
+        for (&key, &deg) in &doc.skew {
+            if added.contains(&key.0) {
+                self.rotations.insert(key, ((deg.clamp(-MAX_ROTATION, MAX_ROTATION)) * 100.0).round() / 100.0);
+            }
+        }
+        let blank = added.clone().filter(|&i| doc.pages[i].blank).count();
+        self.order.extend(added.clone());
+        let total = self.visible_pages().len();
+        let n = added.len();
+        let mut text = if n == 1 {
+            format!("Added page {total}.")
+        } else {
+            format!("Added {n} pages.")
+        };
+        text.push_str(&format!(" The document now has {total} page{}.", if total == 1 { "" } else { "s" }));
+        if blank > 0 {
+            text.push_str(" The new page looks blank.");
+        }
+        self.message = Some((text, MsgKind::Info));
+        self.open_section = Some(Section::Preview);
+        if let Some(first) = added.clone().next() {
+            self.go_to_page(first);
+        }
     }
 
     fn discard_document(&mut self) {
@@ -984,11 +1047,32 @@ impl ScanApp {
         }
         ui.add_space(8.0);
         let can_scan = !busy && self.selected_scanner().is_some() && self.caps_rx.is_none();
-        let label = if self.doc.is_some() { "Scan again" } else { "Scan" };
-        let button = egui::Button::new(RichText::new(format!("📄  {label}")).size(17.0))
-            .min_size(Vec2::new(ui.available_width(), 38.0));
-        if ui.add_enabled(can_scan, button).clicked() {
-            self.start_scan(ui.ctx());
+        if self.can_add_pages() {
+            let button = egui::Button::new(RichText::new("📄  Scan next page").size(17.0))
+                .min_size(Vec2::new(ui.available_width(), 38.0));
+            if ui
+                .add_enabled(can_scan, button)
+                .on_hover_text("Put the next page on the glass. It is added to the end of the current document.")
+                .clicked()
+            {
+                self.start_scan(ui.ctx(), true);
+            }
+            let pages = self.visible_pages().len();
+            let label = format!("Start over (discard {pages} page{})", if pages == 1 { "" } else { "s" });
+            if ui
+                .add_enabled(can_scan, egui::Button::new(label).min_size(cell(ui, 1)))
+                .on_hover_text("Throw away the current scan and scan a new document")
+                .clicked()
+            {
+                self.start_scan(ui.ctx(), false);
+            }
+        } else {
+            let label = if self.doc.is_some() { "Scan again" } else { "Scan" };
+            let button = egui::Button::new(RichText::new(format!("📄  {label}")).size(17.0))
+                .min_size(Vec2::new(ui.available_width(), 38.0));
+            if ui.add_enabled(can_scan, button).clicked() {
+                self.start_scan(ui.ctx(), false);
+            }
         }
     }
 
@@ -1072,6 +1156,16 @@ impl ScanApp {
             if !self.deleted.is_empty() {
                 let n = self.deleted.len();
                 ui.small(format!("{n} page{} deleted – not saved.", if n == 1 { "" } else { "s" }));
+            }
+            if self.can_add_pages() {
+                let can_scan = !busy && self.selected_scanner().is_some() && self.caps_rx.is_none();
+                if ui
+                    .add_enabled(can_scan, egui::Button::new("📄  Scan next page").min_size(cell(ui, 1)))
+                    .on_hover_text("Put the next page on the glass. It is added to the end of this document.")
+                    .clicked()
+                {
+                    self.start_scan(ui.ctx(), true);
+                }
             }
         });
 
@@ -2262,6 +2356,47 @@ mod tests {
         assert!(saved.is_file());
         assert_eq!(std::fs::read_to_string(&result).unwrap(), format!("{}\n", saved.display()));
         assert_eq!(*app.saved_files.lock().unwrap(), vec![saved]);
+    }
+
+    #[test]
+    fn flatbed_pages_are_added_to_the_document() {
+        let mut app = ScanApp::with_config(Config::default());
+        app.persist = false;
+        app.config.settings.source = Source::Flatbed;
+        let page = || ScannedPage {
+            full: image::DynamicImage::ImageRgb8(image::RgbImage::new(20, 30)),
+            cropped: None,
+            blank: false,
+        };
+        assert!(!app.can_add_pages(), "nothing to add to yet");
+        app.show_document(ScannedDocument::new(vec![page()], 75, 1).unwrap());
+        assert!(app.can_add_pages());
+        app.rotations.insert(app.page_key(0), 1.0);
+
+        let mut more = ScannedDocument::new(vec![page()], 75, 1).unwrap();
+        more.skew.insert((0, false), -2.0);
+        app.append_pages(more);
+        assert_eq!(app.visible_pages(), vec![0, 1]);
+        assert_eq!(app.page, 1, "shows the new page");
+        assert_eq!(app.rotation(0), 1.0, "edits of earlier pages are kept");
+        assert_eq!(app.rotation(1), -2.0, "new page is straightened");
+        assert_eq!(app.doc.as_ref().unwrap().doc_count(), 1, "one document");
+
+        // A page moved to the front stays there when more pages are added.
+        app.move_page(-1);
+        app.append_pages(ScannedDocument::new(vec![page()], 75, 1).unwrap());
+        assert_eq!(app.visible_pages(), vec![1, 0, 2]);
+        let groups = output::output_groups_in(
+            app.doc.as_ref().unwrap(),
+            &crate::config::ScanSettings { combine_pdf: false, ..Default::default() },
+            &HashSet::new(),
+            &app.order,
+        );
+        assert_eq!(groups, vec![vec![1, 0, 2]], "saved as one PDF in the shown order");
+
+        // With the feeder selected, pages are not added.
+        app.config.settings.source = Source::Feeder;
+        assert!(!app.can_add_pages());
     }
 
     #[test]
