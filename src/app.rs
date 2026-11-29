@@ -1067,7 +1067,7 @@ impl ScanApp {
                 self.start_scan(ui.ctx(), false);
             }
         } else {
-            let label = if self.doc.is_some() { "Scan again" } else { "Scan" };
+            let label = if self.doc.is_some() { "Scan again" } else { "Scan now" };
             let button = egui::Button::new(RichText::new(format!("📄  {label}")).size(17.0))
                 .min_size(Vec2::new(ui.available_width(), 38.0));
             if ui.add_enabled(can_scan, button).clicked() {
@@ -1093,16 +1093,7 @@ impl ScanApp {
 
         subpanel(ui, "Page", |ui| {
             if total > 1 {
-                ui.horizontal(|ui| {
-                    let c = cell(ui, 3);
-                    if ui.add_enabled(pos > 0, egui::Button::new("‹ Prev").min_size(c)).on_hover_text("Previous page (←)").clicked() {
-                        self.step_page(-1);
-                    }
-                    ui.add_sized(c, egui::Label::new(RichText::new(format!("Page {} of {total}", pos + 1)).strong()));
-                    if ui.add_enabled(pos + 1 < total, egui::Button::new("Next ›").min_size(c)).on_hover_text("Next page (→)").clicked() {
-                        self.step_page(1);
-                    }
-                });
+                ui.label(RichText::new(format!("Page {} of {total}", pos + 1)).strong());
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.horizontal(|ui| {
                         let c = cell(ui, 2);
@@ -1167,29 +1158,6 @@ impl ScanApp {
                     self.start_scan(ui.ctx(), true);
                 }
             }
-        });
-
-        subpanel(ui, "Zoom", |ui| {
-            ui.horizontal(|ui| {
-                let c = cell(ui, 3);
-                if ui.add(egui::Button::new("−").min_size(c)).on_hover_text("Zoom out (−)").clicked() {
-                    self.zoom_request = Some(1.0 / 1.25);
-                }
-                ui.add_sized(c, egui::Label::new(RichText::new(format!("{:.0} %", self.view.zoom * 100.0)).strong()));
-                if ui.add(egui::Button::new("+").min_size(c)).on_hover_text("Zoom in (+)").clicked() {
-                    self.zoom_request = Some(1.25);
-                }
-            });
-            ui.horizontal(|ui| {
-                let c = cell(ui, 2);
-                if ui.add(egui::Button::new("Fit").min_size(c)).on_hover_text("Fit page in window (0)").clicked() {
-                    self.view.fit = true;
-                }
-                if ui.add(egui::Button::new("100 %").min_size(c)).on_hover_text("Actual pixels (1)").clicked() {
-                    self.zoom_request = Some(1.0 / self.view.zoom);
-                }
-            });
-            ui.small("Drag to pan · pinch or ⌘/Ctrl + scroll to zoom · double-click toggles fit");
         });
 
         subpanel(ui, "Crop", |ui| {
@@ -1484,7 +1452,7 @@ impl ScanApp {
             }
 
             ui.add_space(8.0);
-            let save = egui::Button::new(RichText::new("💾  Save").size(17.0)).min_size(Vec2::new(ui.available_width(), 38.0));
+            let save = egui::Button::new(RichText::new("💾  Save now").size(17.0)).min_size(Vec2::new(ui.available_width(), 38.0));
             if ui.add(save).clicked() {
                 do_save = true;
             }
@@ -1565,6 +1533,57 @@ impl ScanApp {
     }
 
     // ---- preview ----------------------------------------------------------------
+
+    /// Bar below the viewer: flipping through the pages and zooming. Neither
+    /// changes the document, so they sit with the viewer rather than among
+    /// the editing controls.
+    fn viewer_bar(&mut self, ui: &mut egui::Ui) {
+        let visible = self.visible_pages();
+        let total = visible.len();
+        let pos = visible.iter().position(|&p| p == self.page);
+        let size = Vec2::new(36.0, ui.spacing().interact_size.y);
+        ui.horizontal(|ui| {
+            let has_page = pos.is_some();
+            let pos = pos.unwrap_or(0);
+            if ui
+                .add_enabled(has_page && pos > 0, egui::Button::new("‹").min_size(size))
+                .on_hover_text("Previous page (←)")
+                .clicked()
+            {
+                self.step_page(-1);
+            }
+            let label = if has_page { format!("Page {} of {total}", pos + 1) } else { "No pages".into() };
+            ui.add_sized(Vec2::new(110.0, size.y), egui::Label::new(RichText::new(label).strong()));
+            if ui
+                .add_enabled(has_page && pos + 1 < total, egui::Button::new("›").min_size(size))
+                .on_hover_text("Next page (→)")
+                .clicked()
+            {
+                self.step_page(1);
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new("100 %").min_size(Vec2::new(60.0, size.y))).on_hover_text("Actual pixels (1)").clicked() {
+                    self.zoom_request = Some(1.0 / self.view.zoom);
+                }
+                if ui.add(egui::Button::new("Fit").min_size(Vec2::new(50.0, size.y))).on_hover_text("Fit page in window (0)").clicked() {
+                    self.view.fit = true;
+                }
+                ui.add_space(8.0);
+                if ui.add(egui::Button::new("+").min_size(size)).on_hover_text("Zoom in (+)").clicked() {
+                    self.zoom_request = Some(1.25);
+                }
+                ui.add_sized(
+                    Vec2::new(56.0, size.y),
+                    egui::Label::new(RichText::new(format!("{:.0} %", self.view.zoom * 100.0)).strong()),
+                )
+                .on_hover_text("Drag to pan · pinch or ⌘/Ctrl + scroll to zoom · double-click toggles fit");
+                if ui.add(egui::Button::new("−").min_size(size)).on_hover_text("Zoom out (−)").clicked() {
+                    self.zoom_request = Some(1.0 / 1.25);
+                }
+            });
+        });
+    }
 
     fn texture(&mut self, ctx: &egui::Context, i: usize, crop: bool) -> Option<(egui::TextureId, Vec2)> {
         let doc = self.doc.clone()?;
@@ -1984,6 +2003,12 @@ impl ScanApp {
                 });
             });
 
+        if self.doc.is_some() {
+            egui::Panel::bottom("viewer_bar")
+                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(10, 6)))
+                .show(ui, |ui| self.viewer_bar(ui));
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
             if self.doc.is_some() {
                 self.preview(ui);
@@ -1992,7 +2017,7 @@ impl ScanApp {
                     if self.job.is_some() {
                         ui.label(RichText::new(format!("⏳  {}", self.status)).size(18.0));
                     } else {
-                        ui.label(RichText::new("Choose a scanner and settings on the left, then click Scan.").size(16.0).weak());
+                        ui.label(RichText::new("Choose a scanner and settings on the left, then click “Scan now”.").size(16.0).weak());
                     }
                 });
             }
@@ -2397,6 +2422,51 @@ mod tests {
         // With the feeder selected, pages are not added.
         app.config.settings.source = Source::Feeder;
         assert!(!app.can_add_pages());
+    }
+
+    #[test]
+    fn viewer_bar_flips_pages_and_zooms() {
+        let mut app = ScanApp::with_config(Config::default());
+        app.persist = false;
+        let page = || ScannedPage {
+            full: image::DynamicImage::ImageRgb8(image::RgbImage::new(200, 300)),
+            cropped: None,
+            blank: false,
+        };
+        app.show_document(ScannedDocument::new(vec![page(), page()], 75, 1).unwrap());
+        let ctx = egui::Context::default();
+        let panel = run_frames(&mut app, &ctx, 3)[2];
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 820.0));
+        let click = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+            ..Default::default()
+        };
+        // The bar runs along the bottom of the viewer, right of the side panel.
+        let y = 820.0 - 19.0;
+        let first_button = egui::pos2(panel + 10.0 + 18.0, y);
+        let next_button = egui::pos2(panel + 10.0 + 36.0 + 8.0 + 110.0 + 8.0 + 18.0, y);
+        let _ = ctx.run_ui(click(next_button), |ui| {
+            app.draw(ui);
+        });
+        assert_eq!(app.page, 1, "› shows the next page");
+        run_frames(&mut app, &ctx, 1);
+        let _ = ctx.run_ui(click(first_button), |ui| {
+            app.draw(ui);
+        });
+        assert_eq!(app.page, 0, "‹ goes back");
+        run_frames(&mut app, &ctx, 1);
+
+        // "100 %" is the rightmost button.
+        let _ = ctx.run_ui(click(egui::pos2(1200.0 - 10.0 - 30.0, y)), |ui| {
+            app.draw(ui);
+        });
+        run_frames(&mut app, &ctx, 1);
+        assert!((app.view.zoom - 1.0).abs() < 1e-3 && !app.view.fit, "zoom {}", app.view.zoom);
     }
 
     #[test]
