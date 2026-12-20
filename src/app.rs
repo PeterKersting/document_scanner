@@ -135,6 +135,9 @@ pub struct ScanApp {
 
     message: Option<(String, MsgKind)>,
     last_saved: Option<PathBuf>,
+    /// Files saved from the scan currently shown. The scan stays open after
+    /// saving so it can be adjusted and saved again, e.g. in another format.
+    saved_from_scan: Vec<PathBuf>,
     manual_url: String,
     /// Command-line options (file argument, how to return results to a caller).
     options: StartOptions,
@@ -238,6 +241,7 @@ impl ScanApp {
             start_name: None,
             message: None,
             last_saved: None,
+            saved_from_scan: Vec::new(),
             manual_url: String::new(),
             options: StartOptions::default(),
             saved_files: Arc::default(),
@@ -467,6 +471,7 @@ impl ScanApp {
     }
 
     fn show_document(&mut self, doc: ScannedDocument) {
+        self.saved_from_scan.clear();
         self.textures.clear();
         self.manual_crops.clear();
         self.rotations.clear();
@@ -555,6 +560,7 @@ impl ScanApp {
 
     fn discard_document(&mut self) {
         self.doc = None; // drops the temporary folder
+        self.saved_from_scan.clear();
         if matches!(self.open_section, Some(Section::Preview | Section::Save)) {
             self.open_section = Some(if self.config.scanner_id.is_some() { Section::Scan } else { Section::Scanner });
         }
@@ -843,8 +849,9 @@ impl ScanApp {
             text.push_str(n);
         }
         self.report_saved(&targets, ctx, &mut text);
+        self.saved_from_scan.extend(targets.iter().cloned());
+        text.push_str("\nThe scan stays open – adjust it and save again, or start a new scan.");
         self.message = Some((text, MsgKind::Info));
-        self.discard_document();
     }
 
     /// Hands the saved files over to a calling program and closes the app if
@@ -883,7 +890,7 @@ impl ScanApp {
             Section::Scanner => self.selected_scanner().is_some(),
             Section::Scan => self.doc.is_some(),
             Section::Preview => self.doc.is_some() && self.open_section == Some(Section::Save),
-            Section::Save => false,
+            Section::Save => self.doc.is_some() && !self.saved_from_scan.is_empty(),
         }
     }
 
@@ -1511,11 +1518,34 @@ impl ScanApp {
             }
 
             ui.add_space(8.0);
-            let save = egui::Button::new(RichText::new("💾  Save now").size(17.0)).min_size(Vec2::new(ui.available_width(), 38.0));
+            let label = if self.saved_from_scan.is_empty() { "💾  Save now" } else { "💾  Save again" };
+            let save = egui::Button::new(RichText::new(label).size(17.0)).min_size(Vec2::new(ui.available_width(), 38.0));
             if ui.add(save).clicked() {
                 do_save = true;
             }
-            if ui.add(egui::Button::new("Discard scan").min_size(Vec2::new(ui.available_width(), 28.0))).clicked() {
+            if !self.saved_from_scan.is_empty() {
+                let names: Vec<String> = self
+                    .saved_from_scan
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|f| f.to_string_lossy().to_string()))
+                    .collect();
+                let shown = if names.len() > 3 {
+                    format!("{}, … ({} files)", names[..2].join(", "), names.len())
+                } else {
+                    names.join(", ")
+                };
+                ui.add(egui::Label::new(RichText::new(format!("✔ Saved: {shown}")).small()).wrap());
+            }
+            let (close, hint) = if self.saved_from_scan.is_empty() {
+                ("Discard scan", "Throw away this scan without saving it")
+            } else {
+                ("Close scan", "Done with this scan – the saved files are kept")
+            };
+            if ui
+                .add(egui::Button::new(close).min_size(Vec2::new(ui.available_width(), 28.0)))
+                .on_hover_text(hint)
+                .clicked()
+            {
                 do_discard = true;
             }
         });
@@ -1523,8 +1553,9 @@ impl ScanApp {
             self.start_save(ui.ctx());
         }
         if do_discard {
+            let saved = !self.saved_from_scan.is_empty();
             self.discard_document();
-            self.message = Some(("Scan discarded.".into(), MsgKind::Info));
+            self.message = Some((if saved { "Scan closed." } else { "Scan discarded." }.into(), MsgKind::Info));
         }
     }
 
@@ -1543,9 +1574,10 @@ impl ScanApp {
                 MsgKind::Info => ui.visuals().text_color(),
                 MsgKind::Error => Color32::from_rgb(220, 60, 60),
             };
+            let is_saved = text.starts_with("Saved");
             ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
             ui.horizontal(|ui| {
-                if kind == MsgKind::Info && self.doc.is_none() {
+                if kind == MsgKind::Info && is_saved {
                     if let Some(path) = self.last_saved.clone() {
                         if ui.small_button("Show in folder").clicked() {
                             reveal(&path);
@@ -2439,7 +2471,19 @@ mod tests {
         let saved = dir.path().join("Brief.png");
         assert!(saved.is_file());
         assert_eq!(std::fs::read_to_string(&result).unwrap(), format!("{}\n", saved.display()));
-        assert_eq!(*app.saved_files.lock().unwrap(), vec![saved]);
+        assert_eq!(*app.saved_files.lock().unwrap(), vec![saved.clone()]);
+
+        // The scan stays open and can be saved again in another format.
+        assert!(app.doc.is_some(), "scan is kept after saving");
+        assert!(app.step_done(Section::Save));
+        app.config.settings.format = OutputFormat::Jpeg;
+        let built = output::build(&doc, &app.config.settings, &[], &groups, &|_| {}).unwrap();
+        app.finish_save(built, &ctx);
+        let jpeg = dir.path().join("Brief.jpg");
+        assert!(jpeg.is_file(), "same name, other format");
+        assert_eq!(app.saved_from_scan, vec![saved, jpeg]);
+        app.discard_document();
+        assert!(app.saved_from_scan.is_empty() && !app.step_done(Section::Save));
     }
 
     #[test]
