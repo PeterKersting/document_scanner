@@ -1421,6 +1421,13 @@ impl ScanApp {
                     ui.end_row();
                 }
             });
+            if s.format == OutputFormat::Jpeg && s.color == ColorMode::BlackWhite {
+                ui.colored_label(
+                    WARN,
+                    "JPEG has no black & white mode, so these files get large. PNG or PDF stores \
+                     black & white pages at 1 bit per pixel – about ten times smaller.",
+                );
+            }
             let docs = doc.doc_count();
             if s.format == OutputFormat::Pdf && docs > 1 {
                 ui.add_space(4.0);

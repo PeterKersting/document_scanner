@@ -345,8 +345,77 @@ fn encode_jpeg(img: &DynamicImage, quality: u8, dpi: u32) -> Result<Vec<u8>> {
 }
 
 /// Writes a PDF with one full-page JPEG image per page (no text layer).
-pub fn write_image_pdf(path: &Path, pages: &[(Vec<u8>, u32, u32, bool)], dpi: u32) -> Result<()> {
-    // pages: (jpeg bytes, width px, height px, is_gray)
+/// How a page image is stored in a PDF.
+pub enum PdfImage {
+    /// JPEG data (DCTDecode), grayscale or RGB.
+    Jpeg { data: Vec<u8>, gray: bool },
+    /// Black & white at 1 bit per pixel, rows packed MSB first, 1 = white,
+    /// deflate-compressed (FlateDecode).
+    Bilevel { data: Vec<u8> },
+}
+
+pub struct PdfPage {
+    pub image: PdfImage,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PdfPage {
+    /// Encodes a page for the PDF: black & white pages losslessly at 1 bit
+    /// per pixel, everything else as JPEG.
+    pub fn encode(img: &DynamicImage, bilevel: bool, quality: u8, dpi: u32) -> Result<Self> {
+        let image = if bilevel {
+            PdfImage::Bilevel { data: deflate(&pack_bilevel(&img.to_luma8()))? }
+        } else {
+            PdfImage::Jpeg {
+                data: encode_jpeg(img, quality, dpi)?,
+                gray: matches!(img, DynamicImage::ImageLuma8(_)),
+            }
+        };
+        Ok(Self { image, width: img.width(), height: img.height() })
+    }
+}
+
+/// Packs a black & white image into 1 bit per pixel, each row padded to a
+/// whole byte, most significant bit first; 1 = white (DeviceGray / PNG order).
+pub fn pack_bilevel(img: &image::GrayImage) -> Vec<u8> {
+    let w = img.width() as usize;
+    let row_bytes = w.div_ceil(8);
+    let mut out = vec![0u8; row_bytes * img.height() as usize];
+    for (y, row) in img.rows().enumerate() {
+        let line = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        for (x, p) in row.enumerate() {
+            if p.0[0] >= 128 {
+                line[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    out
+}
+
+fn deflate(data: &[u8]) -> Result<Vec<u8>> {
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    z.write_all(data)?;
+    Ok(z.finish()?)
+}
+
+/// Encodes a black & white image as a 1-bit grayscale PNG with its resolution.
+pub fn encode_png_bilevel(img: &image::GrayImage, dpi: u32) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut buf, img.width(), img.height());
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::One);
+        enc.set_compression(png::Compression::High);
+        let ppm = (dpi as f64 / 0.0254).round() as u32;
+        enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }));
+        let mut writer = enc.write_header()?;
+        writer.write_image_data(&pack_bilevel(img))?;
+    }
+    Ok(buf)
+}
+
+pub fn write_image_pdf(path: &Path, pages: &[PdfPage], dpi: u32) -> Result<()> {
     let mut out: Vec<u8> = Vec::new();
     let mut offsets: Vec<usize> = Vec::new();
     out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -374,9 +443,10 @@ pub fn write_image_pdf(path: &Path, pages: &[(Vec<u8>, u32, u32, bool)], dpi: u3
         &mut offsets,
         b"<< /Producer (ScanDesk) /Creator (ScanDesk) >>",
     );
-    for (i, (jpeg, w, h, gray)) in pages.iter().enumerate() {
-        let pw = *w as f32 * 72.0 / dpi as f32;
-        let ph = *h as f32 * 72.0 / dpi as f32;
+    for (i, page) in pages.iter().enumerate() {
+        let (w, h) = (page.width, page.height);
+        let pw = w as f32 * 72.0 / dpi as f32;
+        let ph = h as f32 * 72.0 / dpi as f32;
         let p = page_obj(i);
         obj(
             &mut out,
@@ -394,13 +464,16 @@ pub fn write_image_pdf(path: &Path, pages: &[(Vec<u8>, u32, u32, bool)], dpi: u3
             &mut offsets,
             format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()).as_bytes(),
         );
+        let (data, color, bits, filter) = match &page.image {
+            PdfImage::Jpeg { data, gray } => (data, if *gray { "DeviceGray" } else { "DeviceRGB" }, 8, "DCTDecode"),
+            PdfImage::Bilevel { data } => (data, "DeviceGray", 1, "FlateDecode"),
+        };
         let mut img = format!(
-            "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /{} /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
-            if *gray { "DeviceGray" } else { "DeviceRGB" },
-            jpeg.len()
+            "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /{color} /BitsPerComponent {bits} /Filter /{filter} /Length {} >>\nstream\n",
+            data.len()
         )
         .into_bytes();
-        img.extend_from_slice(jpeg);
+        img.extend_from_slice(data);
         img.extend_from_slice(b"\nendstream");
         obj(&mut out, &mut offsets, &img);
     }
@@ -462,7 +535,8 @@ pub fn build(
     }
     let out_dir = tempfile::Builder::new().prefix("out-").tempdir_in(doc.temp.path())?.keep();
     let dpi = doc.resolution;
-    let image = |i: usize| -> Cow<DynamicImage> {
+    // Returns the finished page and whether it is pure black & white.
+    let image = |i: usize| -> (Cow<DynamicImage>, bool) {
         let img = doc.page(i, settings.auto_crop);
         let edit = edits.get(i).copied().unwrap_or_default();
         let tone = match (edit.tone, settings.color) {
@@ -490,10 +564,11 @@ pub fn build(
         } else {
             img
         };
-        match edit.crop {
+        let img = match edit.crop {
             Some(c) => Cow::Owned(crop_normalized(&img, c)),
             None => img,
-        }
+        };
+        (img, bilevel)
     };
     let mut notes = Vec::new();
     let mut files = Vec::new();
@@ -503,10 +578,12 @@ pub fn build(
             let jpeg = settings.format == OutputFormat::Jpeg;
             for (k, &i) in groups.iter().flatten().enumerate() {
                 progress(format!("Encoding page {} of {}…", k + 1, groups.len()));
-                let img = image(i);
+                let (img, bilevel) = image(i);
                 let path = out_dir.join(format!("page-{:03}.{}", k + 1, settings.format.extension()));
                 if jpeg {
                     std::fs::write(&path, encode_jpeg(&img, settings.jpeg_quality, dpi)?)?;
+                } else if bilevel {
+                    std::fs::write(&path, encode_png_bilevel(&img.to_luma8(), dpi)?)?;
                 } else {
                     img.save(&path)?;
                 }
@@ -532,16 +609,25 @@ pub fn build(
             for (g, pages) in groups.iter().enumerate() {
                 let n = g + 1;
                 let of = groups.len();
-                // Page images are embedded as JPEG; tesseract passes them through unchanged.
+                // Colour and grayscale pages go in as JPEG, which tesseract passes
+                // through unchanged. Black & white pages go in as 1-bit PNG, which
+                // tesseract keeps at 1 bit per pixel (Flate-compressed).
                 let mut page_files = Vec::new();
-                let mut jpegs = Vec::new();
+                let mut pdf_pages = Vec::new();
                 for &i in pages {
-                    let img = image(i);
-                    let jpeg = encode_jpeg(&img, settings.jpeg_quality, dpi)?;
-                    let path = out_dir.join(format!("doc{n:03}-page{i:03}.jpg"));
-                    std::fs::write(&path, &jpeg)?;
-                    page_files.push(path);
-                    jpegs.push((jpeg, img.width(), img.height(), matches!(img.as_ref(), DynamicImage::ImageLuma8(_))));
+                    let (img, bilevel) = image(i);
+                    let page = PdfPage::encode(&img, bilevel, settings.jpeg_quality, dpi)?;
+                    if ocr.is_some() {
+                        let (path, bytes) = match &page.image {
+                            PdfImage::Jpeg { data, .. } => (out_dir.join(format!("doc{n:03}-page{i:03}.jpg")), data.clone()),
+                            PdfImage::Bilevel { .. } => {
+                                (out_dir.join(format!("doc{n:03}-page{i:03}.png")), encode_png_bilevel(&img.to_luma8(), dpi)?)
+                            }
+                        };
+                        std::fs::write(&path, bytes)?;
+                        page_files.push(path);
+                    }
+                    pdf_pages.push(page);
                 }
                 let base = out_dir.join(format!("document-{n:03}"));
                 let target = base.with_extension("pdf");
@@ -567,7 +653,7 @@ pub fn build(
                 }
                 if !done {
                     progress(format!("Writing PDF {n} of {of}…"));
-                    write_image_pdf(&target, &jpegs, dpi)?;
+                    write_image_pdf(&target, &pdf_pages, dpi)?;
                 }
                 files.push(target);
             }
@@ -796,12 +882,58 @@ mod tests {
     }
 
     #[test]
+    fn packs_black_and_white_rows() {
+        // 10 px wide: two bytes per row, padded; 1 = white.
+        let mut img = image::GrayImage::from_pixel(10, 2, image::Luma([255]));
+        img.put_pixel(0, 0, image::Luma([0]));
+        img.put_pixel(9, 1, image::Luma([0]));
+        assert_eq!(pack_bilevel(&img), vec![0b0111_1111, 0b1100_0000, 0b1111_1111, 0b1000_0000]);
+    }
+
+    #[test]
+    fn black_and_white_png_is_one_bit() {
+        let doc = bar_doc();
+        let s = ScanSettings { format: OutputFormat::Png, color: ColorMode::BlackWhite, ..Default::default() };
+        let groups = output_groups(&doc, &s, &HashSet::new());
+        let built = build(&doc, &s, &[], &groups, &|_| {}).unwrap();
+        let bytes = std::fs::read(&built.files[0]).unwrap();
+        assert_eq!(bytes[24], 1, "IHDR bit depth");
+        assert_eq!(bytes[25], 0, "IHDR colour type: grayscale");
+        let out = image::load_from_memory(&bytes).unwrap().into_luma8();
+        assert_eq!(out.get_pixel(100, 105).0[0], 0);
+        assert_eq!(out.get_pixel(100, 20).0[0], 255);
+    }
+
+    #[test]
+    fn black_and_white_pdf_pages_are_one_bit() {
+        let doc = bar_doc();
+        let s = ScanSettings { color: ColorMode::BlackWhite, ocr: false, ..Default::default() };
+        let groups = output_groups(&doc, &s, &HashSet::new());
+        let built = build(&doc, &s, &[], &groups, &|_| {}).unwrap();
+        let pdf = std::fs::read(&built.files[0]).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/BitsPerComponent 1 /Filter /FlateDecode"), "{text:.400}");
+        assert!(!text.contains("DCTDecode"));
+        // The image stream inflates back to the packed page.
+        let start = pdf.windows(12).position(|w| w == b"/FlateDecode").unwrap();
+        let data_start = pdf[start..].windows(7).position(|w| w == b"stream\n").unwrap() + start + 7;
+        let data_end = pdf[data_start..].windows(10).position(|w| w == b"\nendstream").unwrap() + data_start;
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&pdf[data_start..data_end]), &mut raw).unwrap();
+        let w = 200usize.div_ceil(8);
+        assert_eq!(raw.len(), w * 280);
+        assert_eq!(raw[105 * w + 100 / 8] & (0x80 >> (100 % 8)), 0, "bar is black");
+        assert_ne!(raw[20 * w + 100 / 8] & (0x80 >> (100 % 8)), 0, "paper is white");
+    }
+
+    #[test]
     fn writes_plain_pdf() {
         let dir = tempfile::tempdir().unwrap();
         let img = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(300, 400, image::Rgb([200, 10, 10])));
         let jpeg = encode_jpeg(&img, 80, 150).unwrap();
         let path = dir.path().join("t.pdf");
-        write_image_pdf(&path, &[(jpeg.clone(), 300, 400, false), (jpeg, 300, 400, false)], 150).unwrap();
+        let page = |data: Vec<u8>| PdfPage { image: PdfImage::Jpeg { data, gray: false }, width: 300, height: 400 };
+        write_image_pdf(&path, &[page(jpeg.clone()), page(jpeg)], 150).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.starts_with(b"%PDF-1.4"));
         assert!(bytes.ends_with(b"%%EOF\n"));
