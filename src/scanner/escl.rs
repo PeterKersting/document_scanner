@@ -32,7 +32,32 @@ pub fn normalize_base(input: &str) -> String {
     s
 }
 
+/// Printer services that multi-function devices announce. Some devices stop
+/// announcing their scanner service (e.g. in sleep mode) but keep these.
+const PRINTER_SERVICES: [&str; 2] = ["_printer._tcp.local.", "_ipp._tcp.local."];
+
+/// A printer announcement that may belong to a device that can also scan.
+struct PrinterCandidate {
+    uuid: Option<String>,
+    name: String,
+    host: String,
+}
+
+/// Prefers an IPv4 address of a resolved service; falls back to its host name.
+fn service_host(svc: &mdns_sd::ResolvedService) -> (String, bool) {
+    let mut addrs: Vec<IpAddr> = svc.addresses.iter().map(|a| a.to_ip_addr()).collect();
+    addrs.sort_by_key(|a| !a.is_ipv4());
+    match addrs.first() {
+        Some(IpAddr::V4(a)) => (a.to_string(), true),
+        _ => (svc.host.trim_end_matches('.').to_string(), false),
+    }
+}
+
 /// Browses mDNS for eSCL scanners for `timeout`.
+///
+/// Scanners announce `_uscan._tcp`. Multi-function devices whose scanner
+/// announcement is missing are found through their printer announcement and
+/// asked directly whether they speak eSCL.
 pub fn discover(timeout: Duration) -> Vec<ScannerInfo> {
     let mut found: Vec<ScannerInfo> = Vec::new();
     let daemon = match mdns_sd::ServiceDaemon::new() {
@@ -42,35 +67,46 @@ pub fn discover(timeout: Duration) -> Vec<ScannerInfo> {
             return found;
         }
     };
-    let rx = match daemon.browse(SERVICE) {
-        Ok(rx) => rx,
-        Err(e) => {
-            log::warn!("mDNS browse failed: {e}");
-            let _ = daemon.shutdown();
-            return found;
+    let mut browsers = Vec::new();
+    for service in std::iter::once(SERVICE).chain(PRINTER_SERVICES) {
+        match daemon.browse(service) {
+            Ok(rx) => browsers.push((service, rx)),
+            Err(e) => log::warn!("mDNS browse for {service} failed: {e}"),
         }
-    };
+    }
+    let mut printers: Vec<PrinterCandidate> = Vec::new();
     let deadline = Instant::now() + timeout;
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match rx.recv_timeout(deadline - now) {
-            Ok(mdns_sd::ServiceEvent::ServiceResolved(svc)) => {
+    while Instant::now() < deadline {
+        let mut idle = true;
+        for (service, rx) in &browsers {
+            while let Ok(event) = rx.try_recv() {
+                idle = false;
+                let mdns_sd::ServiceEvent::ServiceResolved(svc) = event else { continue };
                 let txt = &svc.txt_properties;
+                let uuid = txt
+                    .get_property_val_str("UUID")
+                    .or(txt.get_property_val_str("uuid"))
+                    .map(|u| u.to_lowercase());
+                let (host, ipv4) = service_host(&svc);
+                if *service != SERVICE {
+                    // Printer announcement: remember it unless the device says it cannot scan.
+                    if txt.get_property_val_str("Scan").is_some_and(|v| v.eq_ignore_ascii_case("F")) {
+                        continue;
+                    }
+                    let name = txt
+                        .get_property_val_str("ty")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| svc.fullname.split("._").next().unwrap_or(&svc.fullname).to_string());
+                    if !printers.iter().any(|p| p.host == host || (uuid.is_some() && p.uuid == uuid)) {
+                        printers.push(PrinterCandidate { uuid, name, host });
+                    }
+                    continue;
+                }
                 let rs = txt
                     .get_property_val_str("rs")
                     .unwrap_or("eSCL")
                     .trim_matches('/')
                     .to_string();
-                // Prefer an IPv4 address; fall back to the host name.
-                let mut addrs: Vec<IpAddr> = svc.addresses.iter().map(|a| a.to_ip_addr()).collect();
-                addrs.sort_by_key(|a| !a.is_ipv4());
-                let host = match addrs.first() {
-                    Some(IpAddr::V4(a)) => a.to_string(),
-                    _ => svc.host.trim_end_matches('.').to_string(),
-                };
                 let base = if rs.is_empty() {
                     format!("http://{host}:{}", svc.port)
                 } else {
@@ -85,13 +121,13 @@ pub fn discover(timeout: Duration) -> Vec<ScannerInfo> {
                     .get_property_val_str("ty")
                     .map(str::to_string)
                     .unwrap_or(instance);
-                let id = match txt.get_property_val_str("UUID").or(txt.get_property_val_str("uuid")) {
-                    Some(u) => format!("escl:{}", u.to_lowercase()),
+                let id = match &uuid {
+                    Some(u) => format!("escl:{u}"),
                     None => format!("escl:{}", svc.fullname),
                 };
                 if let Some(existing) = found.iter_mut().find(|s| s.id == id) {
                     // Same device seen on another interface; keep an IPv4 entry.
-                    if matches!(addrs.first(), Some(IpAddr::V4(_))) {
+                    if ipv4 {
                         existing.backend = Backend::Escl { base };
                     }
                 } else {
@@ -102,13 +138,96 @@ pub fn discover(timeout: Duration) -> Vec<ScannerInfo> {
                     });
                 }
             }
-            Ok(_) => {}
-            Err(_) => break,
+        }
+        if idle {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let _ = daemon.stop_browse(SERVICE);
+    for (service, _) in &browsers {
+        let _ = daemon.stop_browse(service);
+    }
     let _ = daemon.shutdown();
+
+    // Devices only seen as printers: ask them for eSCL scanner capabilities.
+    let candidates: Vec<PrinterCandidate> = printers
+        .into_iter()
+        .filter(|p| !found.iter().any(|s| is_same_device(s, p)))
+        .collect();
+    let probes: Vec<_> = candidates
+        .into_iter()
+        .map(|p| std::thread::spawn(move || probe_printer(p)))
+        .collect();
+    for probe in probes {
+        if let Ok(Some(scanner)) = probe.join() {
+            if !found.iter().any(|s| s.id == scanner.id) {
+                log::info!("found {} through its printer announcement", scanner.name);
+                found.push(scanner);
+            }
+        }
+    }
     found
+}
+
+fn is_same_device(scanner: &ScannerInfo, printer: &PrinterCandidate) -> bool {
+    if let Some(u) = &printer.uuid {
+        if scanner.id == format!("escl:{u}") {
+            return true;
+        }
+    }
+    matches!(&scanner.backend, Backend::Escl { base } if base_host(base) == Some(printer.host.as_str()))
+}
+
+/// Host part of an eSCL base URL (`http://host:port/eSCL` → `host`).
+fn base_host(base: &str) -> Option<&str> {
+    let rest = base.split_once("://")?.1;
+    let authority = rest.split('/').next()?;
+    Some(authority.rsplit_once(':').map_or(authority, |(h, _)| h))
+}
+
+/// Checks whether a printer also offers an eSCL scanner at the usual address.
+fn probe_printer(p: PrinterCandidate) -> Option<ScannerInfo> {
+    let mut scanner = identify(&format!("http://{}/eSCL", p.host))?;
+    if let Some(u) = p.uuid {
+        scanner.id = format!("escl:{u}");
+    }
+    scanner.name = p.name;
+    Some(scanner)
+}
+
+/// Asks the eSCL scanner at `base` for its capabilities. Returns it with the
+/// same id as its Bonjour announcement (from the UUID it reports) and its
+/// model name, or `None` if nothing answers there.
+pub fn identify(base: &str) -> Option<ScannerInfo> {
+    let base = base.trim_end_matches('/').to_string();
+    let mut resp = agent(Duration::from_secs(3)).get(&format!("{base}/ScannerCapabilities")).call().ok()?;
+    if resp.status() != 200 {
+        return None;
+    }
+    let body = resp.body_mut().read_to_string().ok()?;
+    if !body.contains("ScannerCapabilities") {
+        return None;
+    }
+    Some(identity_from_capabilities(&body, base))
+}
+
+fn identity_from_capabilities(xml: &str, base: String) -> ScannerInfo {
+    let id = match xml_text(xml, "UUID") {
+        Some(u) if !u.is_empty() => format!("escl:{}", u.to_lowercase()),
+        _ => format!("escl-url:{base}"),
+    };
+    let name = xml_text(xml, "MakeAndModel")
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| base_host(&base).unwrap_or(&base).to_string());
+    ScannerInfo { id, name, backend: Backend::Escl { base } }
+}
+
+/// Text of the first element named `local` (any namespace prefix) in `xml`.
+fn xml_text(xml: &str, local: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    doc.descendants()
+        .find(|n| n.tag_name().name() == local)
+        .and_then(|n| n.text())
+        .map(|t| t.trim().to_string())
 }
 
 // ---- XML helpers ---------------------------------------------------------
@@ -410,6 +529,26 @@ pub fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_comes_from_capabilities() {
+        let xml = r#"<?xml version="1.0"?><scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
+            <pwg:MakeAndModel>HP LaserJet Pro MFP 4102dw</pwg:MakeAndModel>
+            <scan:UUID>34F48E71-76F3-4ABE-9ECD-747C1FE7F64B</scan:UUID></scan:ScannerCapabilities>"#;
+        let s = identity_from_capabilities(xml, "http://192.168.0.137/eSCL".into());
+        assert_eq!(s.id, "escl:34f48e71-76f3-4abe-9ecd-747c1fe7f64b", "same id as the Bonjour announcement");
+        assert_eq!(s.name, "HP LaserJet Pro MFP 4102dw");
+        // Without UUID and model: identified by its address.
+        let s = identity_from_capabilities("<ScannerCapabilities/>", "http://10.0.0.5:8080/eSCL".into());
+        assert_eq!(s.id, "escl-url:http://10.0.0.5:8080/eSCL");
+        assert_eq!(s.name, "10.0.0.5");
+    }
+
+    #[test]
+    fn host_of_base_url() {
+        assert_eq!(base_host("http://192.168.0.137:80/eSCL"), Some("192.168.0.137"));
+        assert_eq!(base_host("http://HP.local/eSCL"), Some("HP.local"));
+    }
 
     #[test]
     fn base_urls() {

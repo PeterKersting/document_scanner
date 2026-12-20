@@ -171,6 +171,18 @@ pub struct Config {
     pub manual_scanners: Vec<String>,
     /// Show the orientation grid over the preview.
     pub show_grid: bool,
+    /// Network scanners found before, with the address they answered on.
+    /// Asked directly when Bonjour finds nothing (e.g. multicast lost on Wi-Fi).
+    pub known_scanners: Vec<KnownScanner>,
+}
+
+/// A network (eSCL) scanner that was found before.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct KnownScanner {
+    pub id: String,
+    pub name: String,
+    /// eSCL base URL, e.g. `http://192.168.0.137:80/eSCL`.
+    pub base: String,
 }
 
 fn config_path() -> Option<PathBuf> {

@@ -77,17 +77,53 @@ impl Default for Capabilities {
 }
 
 /// Finds all scanners reachable from this machine.
-pub fn discover(timeout: Duration, manual: &[String]) -> Vec<ScannerInfo> {
+/// Looks for scanners: Bonjour (eSCL), SANE, scanners added by address
+/// (`manual`) and network scanners found before (`known`), which are asked
+/// directly when Bonjour misses them.
+pub fn discover(timeout: Duration, manual: &[String], known: &[crate::config::KnownScanner]) -> Vec<ScannerInfo> {
     let sane = std::thread::spawn(sane::discover);
     let mut found = escl::discover(timeout);
+    // Ask the remembered and hand-added addresses in parallel.
+    let mut asks: Vec<(String, Option<String>, Option<String>)> = Vec::new(); // (base, known id, known name)
+    for k in known {
+        if !found.iter().any(|s| s.id == k.id) {
+            asks.push((k.base.clone(), Some(k.id.clone()), Some(k.name.clone())));
+        }
+    }
     for url in manual {
         let base = escl::normalize_base(url);
-        if !found.iter().any(|s| s.backend == (Backend::Escl { base: base.clone() })) {
-            found.push(ScannerInfo {
-                id: format!("escl-url:{base}"),
-                name: format!("{base} (manual)"),
-                backend: Backend::Escl { base },
-            });
+        if !asks.iter().any(|a| a.0 == base) {
+            asks.push((base, None, None));
+        }
+    }
+    let answers: Vec<_> = asks
+        .into_iter()
+        .map(|(base, id, name)| std::thread::spawn(move || (escl::identify(&base), base, id, name)))
+        .collect();
+    for answer in answers {
+        let Ok((info, base, known_id, known_name)) = answer.join() else { continue };
+        match (info, known_id) {
+            // A remembered scanner answered at its old address (and is still the same device).
+            (Some(mut s), Some(id)) if s.id == id || s.id.starts_with("escl-url:") => {
+                s.id = id;
+                s.name = known_name.unwrap_or(s.name);
+                if !found.iter().any(|f| f.id == s.id) {
+                    log::info!("found {} at its last known address {base}", s.name);
+                    found.push(s);
+                }
+            }
+            (_, Some(_)) => {}
+            // Added by hand: listed even when it does not answer right now.
+            (info, None) => {
+                let s = info.unwrap_or_else(|| ScannerInfo {
+                    id: format!("escl-url:{base}"),
+                    name: format!("{base} (manual)"),
+                    backend: Backend::Escl { base: base.clone() },
+                });
+                if !found.iter().any(|f| f.id == s.id || f.backend == s.backend) {
+                    found.push(s);
+                }
+            }
         }
     }
     if let Ok(mut s) = sane.join() {

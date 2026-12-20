@@ -252,8 +252,9 @@ impl ScanApp {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         let manual = self.config.manual_scanners.clone();
+        let known = self.config.known_scanners.clone();
         std::thread::spawn(move || {
-            let found = scanner::discover(Duration::from_secs(3), &manual);
+            let found = scanner::discover(Duration::from_secs(3), &manual, &known);
             let _ = tx.send(found);
             ctx.request_repaint();
         });
@@ -308,11 +309,28 @@ impl ScanApp {
             return;
         }
         self.next_discovery = None;
+        self.remember_scanners();
         if self.selected_scanner().is_none() {
             self.config.scanner_id = self.scanners.first().map(|s| s.id.clone());
         }
         self.caps_loaded_for = None;
         self.load_capabilities(ctx);
+    }
+
+    /// Remembers where network scanners answered, so they can be asked
+    /// directly the next time Bonjour misses them.
+    fn remember_scanners(&mut self) {
+        for s in &self.scanners {
+            let scanner::Backend::Escl { base } = &s.backend else { continue };
+            if !s.id.starts_with("escl:") {
+                continue; // added by address: already kept in manual_scanners
+            }
+            let entry = crate::config::KnownScanner { id: s.id.clone(), name: s.name.clone(), base: base.clone() };
+            match self.config.known_scanners.iter_mut().find(|k| k.id == s.id) {
+                Some(k) => *k = entry,
+                None => self.config.known_scanners.push(entry),
+            }
+        }
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -2525,6 +2543,15 @@ mod tests {
         };
         app.scanners_found(vec![hp], &ctx);
         assert!(app.next_discovery.is_none());
+        assert_eq!(
+            app.config.known_scanners,
+            vec![crate::config::KnownScanner {
+                id: "escl:hp".into(),
+                name: "HP".into(),
+                base: "http://127.0.0.1:9/eSCL".into()
+            }],
+            "its address is remembered for when Bonjour misses it"
+        );
         assert_eq!(app.selected_scanner().map(|s| s.name.as_str()), Some("HP"));
         assert!(app.step_done(Section::Scanner));
     }

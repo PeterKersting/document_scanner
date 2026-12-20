@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn scan_pages(settings: &ScanSettings) -> anyhow::Result<Vec<image::RgbImage>> {
-    let found = scanner::discover(Duration::from_secs(3), &[]);
+    let found = scanner::discover(Duration::from_secs(3), &[], &[]);
     for s in &found {
         println!("found: {} [{}] {:?}", s.name, s.id, s.backend);
     }
