@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 enum JobMsg {
     Progress(String),
@@ -81,6 +81,8 @@ const SUBPANEL_BAR_DARK: Color32 = Color32::from_gray(96);
 const SUBPANEL_BAR_LIGHT: Color32 = Color32::from_gray(70);
 const SUBPANEL_TITLE: Color32 = Color32::WHITE;
 const SUBPANEL_ACCENT: Color32 = Color32::from_rgb(90, 160, 230);
+/// How often to look for scanners again while none is found.
+const DISCOVERY_RETRY: Duration = Duration::from_secs(5);
 const MAX_ROTATION: f32 = 5.0;
 const GRID_SPACING: f32 = 40.0;
 const WARN: Color32 = Color32::from_rgb(214, 134, 20);
@@ -91,6 +93,8 @@ pub struct ScanApp {
 
     scanners: Vec<ScannerInfo>,
     discovery: Option<Receiver<Vec<ScannerInfo>>>,
+    /// When to search again while no scanner is found (e.g. switched off).
+    next_discovery: Option<Instant>,
     caps: Capabilities,
     caps_loaded_for: Option<String>,
     caps_rx: Option<Receiver<(String, Result<Capabilities, String>)>>,
@@ -208,6 +212,7 @@ impl ScanApp {
             config,
             scanners: Vec::new(),
             discovery: None,
+            next_discovery: None,
             caps: Capabilities::default(),
             caps_loaded_for: None,
             caps_rx: None,
@@ -243,6 +248,7 @@ impl ScanApp {
     // ---- background work ------------------------------------------------------
 
     fn start_discovery(&mut self, ctx: &egui::Context) {
+        self.next_discovery = None;
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         let manual = self.config.manual_scanners.clone();
@@ -292,16 +298,38 @@ impl ScanApp {
         }
     }
 
+    /// Takes the result of a scanner search. The saved scanner stays selected
+    /// while it is missing, so it is picked again as soon as it reappears.
+    fn scanners_found(&mut self, found: Vec<ScannerInfo>, ctx: &egui::Context) {
+        self.scanners = found;
+        if self.scanners.is_empty() {
+            self.next_discovery = Some(Instant::now() + DISCOVERY_RETRY);
+            ctx.request_repaint_after(DISCOVERY_RETRY);
+            return;
+        }
+        self.next_discovery = None;
+        if self.selected_scanner().is_none() {
+            self.config.scanner_id = self.scanners.first().map(|s| s.id.clone());
+        }
+        self.caps_loaded_for = None;
+        self.load_capabilities(ctx);
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.discovery {
             if let Ok(found) = rx.try_recv() {
                 self.discovery = None;
-                self.scanners = found;
-                if self.selected_scanner().is_none() {
-                    self.config.scanner_id = self.scanners.first().map(|s| s.id.clone());
-                }
-                self.caps_loaded_for = None;
-                self.load_capabilities(ctx);
+                self.scanners_found(found, ctx);
+            }
+        }
+        // While no scanner is around, keep looking so one that is switched on
+        // or wakes up appears by itself.
+        if let Some(at) = self.next_discovery {
+            let now = Instant::now();
+            if now >= at {
+                self.start_discovery(ctx);
+            } else {
+                ctx.request_repaint_after(at - now);
             }
         }
         if let Some(rx) = &self.caps_rx {
@@ -834,7 +862,7 @@ impl ScanApp {
     /// Steps that are finished and get a check mark.
     fn step_done(&self, section: Section) -> bool {
         match section {
-            Section::Scanner => self.config.scanner_id.is_some(),
+            Section::Scanner => self.selected_scanner().is_some(),
             Section::Scan => self.doc.is_some(),
             Section::Preview => self.doc.is_some() && self.open_section == Some(Section::Save),
             Section::Save => false,
@@ -846,7 +874,9 @@ impl ScanApp {
             Section::Scanner => self
                 .selected_scanner()
                 .map(|s| s.name.clone())
-                .unwrap_or_else(|| "none selected".into()),
+                .unwrap_or_else(|| {
+                    if self.scanners.is_empty() { "searching…".into() } else { "none selected".into() }
+                }),
             Section::Scan => {
                 let s = &self.config.settings;
                 format!("{} · {} dpi · {}", s.source.label(), s.resolution, s.color.label())
@@ -926,8 +956,9 @@ impl ScanApp {
     }
 
     fn scanner_section(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let polling = self.scanners.is_empty() && (self.discovery.is_some() || self.next_discovery.is_some());
         let selected = self.selected_scanner().map(|s| s.name.clone()).unwrap_or_else(|| {
-            if self.discovery.is_some() { "Searching…".into() } else { "No scanner found".into() }
+            if polling || self.discovery.is_some() { "Searching for scanners…".into() } else { "No scanner selected".into() }
         });
         let mut new_id = self.config.scanner_id.clone();
         let mut refresh = false;
@@ -969,6 +1000,9 @@ impl ScanApp {
                 ui.spinner();
                 ui.label("Reading scanner options…");
             });
+        }
+        if polling {
+            ui.small("No scanner found yet. Switch your scanner on – it is picked up automatically.");
         }
         egui::CollapsingHeader::new("Add network scanner by address")
             .default_open(false)
@@ -2470,6 +2504,32 @@ mod tests {
     }
 
     #[test]
+    fn keeps_looking_while_no_scanner_is_found() {
+        let mut app = ScanApp::with_config(Config::default());
+        app.persist = false;
+        app.config.scanner_id = Some("escl:hp".into());
+        let ctx = egui::Context::default();
+
+        // Scanner switched off: the choice is kept and a new search is planned.
+        app.scanners_found(Vec::new(), &ctx);
+        assert_eq!(app.config.scanner_id.as_deref(), Some("escl:hp"));
+        let at = app.next_discovery.expect("retry planned");
+        assert!(at > Instant::now() && at <= Instant::now() + DISCOVERY_RETRY);
+        assert!(!app.step_done(Section::Scanner));
+
+        // It shows up again: selected, no more searching.
+        let hp = ScannerInfo {
+            id: "escl:hp".into(),
+            name: "HP".into(),
+            backend: scanner::Backend::Escl { base: "http://127.0.0.1:9/eSCL".into() },
+        };
+        app.scanners_found(vec![hp], &ctx);
+        assert!(app.next_discovery.is_none());
+        assert_eq!(app.selected_scanner().map(|s| s.name.as_str()), Some("HP"));
+        assert!(app.step_done(Section::Scanner));
+    }
+
+    #[test]
     fn one_section_open_at_a_time() {
         let mut app = ScanApp::with_config(Config::default());
         app.persist = false;
@@ -2477,7 +2537,13 @@ mod tests {
         // Later steps are locked until the ones before them are done.
         assert!(!app.step_available(Section::Scan) && !app.step_available(Section::Preview));
         app.config.scanner_id = Some("x".into());
-        assert!(app.step_available(Section::Scan) && app.step_done(Section::Scanner));
+        assert!(app.step_available(Section::Scan) && !app.step_done(Section::Scanner), "chosen but not found");
+        app.scanners = vec![ScannerInfo {
+            id: "x".into(),
+            name: "X".into(),
+            backend: scanner::Backend::Escl { base: "http://127.0.0.1:9/eSCL".into() },
+        }];
+        assert!(app.step_done(Section::Scanner));
         assert!(!app.step_available(Section::Save), "nothing scanned yet");
         let page = || ScannedPage {
             full: image::DynamicImage::ImageRgb8(image::RgbImage::new(20, 30)),
