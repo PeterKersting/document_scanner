@@ -13,9 +13,9 @@ pub enum Source {
 impl Source {
     pub fn label(self) -> &'static str {
         match self {
-            Source::Flatbed => "Flatbed",
-            Source::Feeder => "Document feeder (ADF)",
-            Source::FeederDuplex => "Document feeder, duplex",
+            Source::Flatbed => "Glass (one page at a time)",
+            Source::Feeder => "Page feeder – one side",
+            Source::FeederDuplex => "Page feeder – both sides",
         }
     }
     pub fn is_feeder(self) -> bool {
