@@ -81,6 +81,15 @@ const SUBPANEL_BAR_DARK: Color32 = Color32::from_gray(96);
 const SUBPANEL_BAR_LIGHT: Color32 = Color32::from_gray(70);
 const SUBPANEL_TITLE: Color32 = Color32::WHITE;
 const SUBPANEL_ACCENT: Color32 = Color32::from_rgb(90, 160, 230);
+/// Background of a step section (card) in the sidebar, collapsed and open.
+/// Dark theme: between the panel background and the buttons.
+const CARD_DARK: Color32 = Color32::from_gray(38);
+const CARD_DARK_OPEN: Color32 = Color32::from_gray(42);
+/// Light theme: darker than the panel, buttons stay lighter than the card.
+const CARD_LIGHT: Color32 = Color32::from_gray(232);
+const CARD_LIGHT_OPEN: Color32 = Color32::from_gray(236);
+/// Space between two cards.
+const CARD_GAP: f32 = 6.0;
 /// How often to look for scanners again while none is found.
 const DISCOVERY_RETRY: Duration = Duration::from_secs(5);
 const MAX_ROTATION: f32 = 5.0;
@@ -923,8 +932,36 @@ impl ScanApp {
         }
     }
 
-    /// A collapsible section; only `self.open_section` is expanded.
+    /// A collapsible section, drawn as a card with its own background so the
+    /// steps stand apart from each other; only `self.open_section` is expanded.
     fn section(&mut self, ui: &mut egui::Ui, section: Section, add_body: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        let open = self.step_available(section) && self.open_section == Some(section);
+        let dark = ui.visuals().dark_mode;
+        let fill = match (dark, open) {
+            (true, false) => CARD_DARK,
+            (true, true) => CARD_DARK_OPEN,
+            (false, false) => CARD_LIGHT,
+            (false, true) => CARD_LIGHT_OPEN,
+        };
+        // The open card gets an accent outline: it is where the work happens.
+        let stroke = if open {
+            egui::Stroke::new(1.0, SUBPANEL_ACCENT.gamma_multiply(0.6))
+        } else {
+            egui::Stroke::new(1.0, Color32::TRANSPARENT)
+        };
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(8)
+            .inner_margin(egui::Margin { left: 4, right: 6, top: 4, bottom: 4 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.section_content(ui, section, add_body);
+            });
+        ui.add_space(CARD_GAP);
+    }
+
+    fn section_content(&mut self, ui: &mut egui::Ui, section: Section, add_body: impl FnOnce(&mut Self, &mut egui::Ui)) {
         let available = self.step_available(section);
         let done = self.step_done(section);
         let open = available && self.open_section == Some(section);
@@ -977,7 +1014,6 @@ impl ScanApp {
                 add_body(self, ui);
             });
         });
-        ui.add_space(2.0);
     }
 
     fn scanner_section(&mut self, ui: &mut egui::Ui, busy: bool) {
